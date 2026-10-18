@@ -737,7 +737,10 @@ there isn't always the same thing:
 - `--update-snapshots` — write the `#attest(stdout = …)` snapshots the run
   didn't match instead of failing on them (see [Snapshots of
   stdout](#snapshots-of-stdout))
-- `-d`, `--debug` — enable debug logging
+- `-d`, `--debug` — enable debug logging. It goes to stderr, along with every
+  other line attest prints about itself: stdout carries only the output meant
+  to be read by a program (`attest list`'s selectors, `--json`'s JSONL), so
+  `attest . --json -d | jq` still sees nothing but JSON
 
 ### Stopping a run early
 
@@ -961,6 +964,18 @@ than adding to it, so a file the test no longer writes does not linger in its
 delta. Only a directory holding an `xtrace.log` counts as an earlier copy:
 anything else that happens to have a test's name is left in place, and that
 test's context is not saved (with a warning naming the path).
+
+A copy that could not be made is reported on stderr — one `warning:` line per
+test, naming what it was and why:
+
+```
+❯ attest . --save-context ./results
+warning: failed to save the working directory for testHello: No space left on device (os error 28)
+```
+
+The run is unaffected and still passes on its own merits; you are told so that
+an empty `results/testHello/` is something you read about rather than something
+you discover an hour later.
 
 Saved files keep their permissions, minus the set-user-ID, set-group-ID and
 sticky bits: those files are whatever the test chose to write, and the copy is
