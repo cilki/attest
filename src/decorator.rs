@@ -488,6 +488,12 @@ impl Condition {
                 }
             }
             Kind::Syscalls { allow, set } => {
+                // A deny-list of nothing — every name it spelled belongs to
+                // another architecture — watches nothing, so there is no log
+                // to read, and nothing it could catch.
+                if !*allow && set.is_empty() {
+                    return Verdict::Ok;
+                }
                 let Some(log) = sample.syscalls else {
                     return Verdict::Unmeasured(Measure::Syscalls);
                 };
@@ -794,17 +800,20 @@ fn parse_condition(text: &str) -> Result<Kind, String> {
         };
         let rest = strip_word(rest, "in")
             .ok_or_else(|| "expected `in` or `not in` after `syscalls`".to_string())?;
-        let set = parse_set(rest)?
-            .iter()
-            .map(|name| {
-                name.parse::<Sysno>().map_err(|_| {
-                    format!(
-                        "`{name}` is not a system call on {}",
-                        std::env::consts::ARCH
-                    )
-                })
-            })
-            .collect::<Result<Vec<_>, _>>()?;
+        // A name this architecture lacks but another has (`open`, `mkdir`,
+        // `fork` exist on x86_64 and not on aarch64) is one no process here
+        // can make: left out, it is never made, which is what it means in
+        // either form. Refusing it would make a test file written on one
+        // machine unparseable on the other. Only a name no table has is
+        // a mistake.
+        let mut set = Vec::new();
+        for name in parse_set(rest)? {
+            match name.parse::<Sysno>() {
+                Ok(nr) => set.push(nr),
+                Err(()) if is_foreign_syscall(&name) => {}
+                Err(()) => return Err(format!("`{name}` is not a system call")),
+            }
+        }
         return Ok(Kind::Syscalls { allow, set });
     }
     // Reserved for `hosts in {…}`, which nothing enforces yet: refused here,
@@ -847,6 +856,32 @@ fn strip_word<'a>(text: &'a str, word: &str) -> Option<&'a str> {
         return None;
     }
     Some(rest.trim_start())
+}
+
+/// Whether `name` is a system call in some architecture's table — the
+/// `syscalls` crate's, all of which are compiled in for exactly this.
+fn is_foreign_syscall(name: &str) -> bool {
+    macro_rules! in_any {
+        ($($arch:ident),*) => {
+            false $(|| name.parse::<syscalls::$arch::Sysno>().is_ok())*
+        };
+    }
+    in_any!(
+        aarch64,
+        arm,
+        loongarch64,
+        mips,
+        mips64,
+        powerpc,
+        powerpc64,
+        riscv32,
+        riscv64,
+        s390x,
+        sparc,
+        sparc64,
+        x86,
+        x86_64
+    )
 }
 
 /// Parse `{a, b, c}`. Items are trimmed raw text; a trailing comma is allowed
@@ -1451,6 +1486,48 @@ testX() {
         assert_eq!(blocks[1].first_line, 6);
     }
 
+    /// A system call another architecture has and this one does not: `open`
+    /// is x86_64's and not aarch64's or riscv64's, `riscv_flush_icache` is
+    /// riscv64's alone, so one of them is foreign wherever this runs.
+    fn foreign_syscall() -> &'static str {
+        syscalls::x86_64::Sysno::iter()
+            .map(|nr| nr.name())
+            .chain(syscalls::riscv64::Sysno::iter().map(|nr| nr.name()))
+            .find(|name| name.parse::<Sysno>().is_err())
+            .unwrap()
+    }
+
+    #[test]
+    fn a_syscall_of_another_architecture_is_one_never_made() {
+        let foreign = foreign_syscall();
+        // Left out of the set, in either form: no process here can make it.
+        let d = one(&format!(
+            "#attest(syscalls not in {{socket, {foreign}}}, syscalls in {{{foreign}, read}})"
+        ));
+        assert_eq!(
+            d.conditions[0].kind,
+            Kind::Syscalls {
+                allow: false,
+                set: vec![Sysno::socket]
+            }
+        );
+        assert_eq!(
+            d.conditions[1].kind,
+            Kind::Syscalls {
+                allow: true,
+                set: vec![Sysno::read]
+            }
+        );
+        // A deny-list of nothing but such names watches nothing, and holds
+        // without a log — it is not an unmeasured condition.
+        let d = one(&format!("#attest(syscalls not in {{{foreign}}})"));
+        assert!(d.conditions[0].kind.watched_syscalls().is_empty());
+        assert!(matches!(
+            d.conditions[0].check(&sample_of(Duration::ZERO, None)),
+            Verdict::Ok
+        ));
+    }
+
     #[test]
     fn set_conditions_parse() {
         let d = one("#attest(syscalls not in {socket, connect}, writes in {./build, /tmp,})");
@@ -1473,7 +1550,7 @@ testX() {
                 set: vec![Sysno::read, Sysno::write]
             }
         );
-        // A syscall is a name in this architecture's table, and a write
+        // A syscall is a name in some architecture's table, and a write
         // root is a path that says where it is relative to.
         for (text, word) in [
             ("syscalls in {read, frobnicate}", "frobnicate"),

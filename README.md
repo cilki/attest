@@ -198,8 +198,12 @@ testOffline() {
 
 `syscalls not in {…}` fails the test if any process in its tree made one of
 the named system calls; `syscalls in {…}` fails it if any process made one
-*not* named. The names are those of this machine's architecture (`socket`,
-`connect`, `execve`, …), and a name that isn't one is a parse error. The
+*not* named. The names are the kernel's own (`socket`, `connect`, `execve`,
+…), and a name that is a system call on no architecture is a parse error. One
+that only another architecture has — `open`, `mkdir` and `fork` exist on
+x86_64 but not on aarch64, which only has `openat`, `mkdirat` and `clone` —
+is accepted and can never be made here, so the same test file parses on
+both; name the `*at` form too if that is what you mean to catch. The
 report says what was made — `made socket, connect` — and `--json` carries the
 full count of every watched syscall under `syscalls`. Nothing is blocked:
 the test runs exactly as it would have, and is judged afterwards.

@@ -148,8 +148,13 @@
   range), with the unit family fixed by the metric (`Unit`: durations in
   microseconds, sizes in bytes, counts bare) — or one of the set forms:
   `syscalls in`/`not in {…}` (each name resolved against this architecture's
-  table through the `syscalls` crate at parse time, so a typo is a parse
-  error and `Kind::Syscalls` holds `Sysno`s; `watched_syscalls` is the set
+  table through the `syscalls` crate at parse time, so `Kind::Syscalls`
+  holds `Sysno`s; a name only another architecture's table has — `open` on
+  aarch64 — is dropped from the set, since no process here can make it and
+  refusing it would make a file written on x86_64 unparseable on aarch64,
+  while a name no table has is a typo and a parse error (`is_foreign_syscall`,
+  which is why the crate's `all` feature is on); a `not in` set emptied that
+  way holds without a log; `watched_syscalls` is the set
   the run has to listen for, the set itself for `not in` and its complement
   for `in`), `writes in {…}` (each item `/absolute` or `./relative`, no
   `..` — a bare `build` would mean one thing or the other depending on who
