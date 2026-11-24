@@ -68,7 +68,9 @@
   answers cannot disagree: `shebang_shell` reads the interpreter out of a
   shebang line (`#!/usr/bin/env bash` included) and `script_shell` turns a
   script's *text* into the shell to exec it with — the shebang's shell if it
-  is installed, `/bin/sh` if it is not, `bash` when there is no recognized
+  is installed — at the path the shebang names, or else under its base name
+  on `PATH`, since `#!/bin/bash` on NixOS is asking for a bash that lives
+  elsewhere — `/bin/sh` if it is not, `bash` when there is no recognized
   shebang. It takes the text and not the path because by then the file has
   been read whole and parsed anyway; the runner used to reopen and re-read it
   for the first line on every spawn, once more for every `--repeat`.
@@ -550,7 +552,8 @@ shebang) are checked for test functions; the walk is recursive, skips hidden
 files and directories, and never follows symlinks (a symlinked directory would
 pull in — and run — tests from outside the tree, and one pointing at an ancestor
 would yield each test once per level), while a path passed directly is always
-scanned whatever it is named. Each test runs under the shell named by its file's shebang, falling
+scanned whatever it is named. Each test runs under the shell named by its file's shebang, looked
+up on `PATH` by name when it is not at the path the shebang gives, falling
 back to `/bin/sh` when that shell is not installed and to `bash` when there is
 no recognized shebang. Every command
 in a test function is an implicit assertion - if it exits nonzero, the test

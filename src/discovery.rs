@@ -115,20 +115,28 @@ fn shebang_shell(line: &str) -> Option<&str> {
     matches!(basename, "sh" | "bash" | "zsh" | "dash" | "ash" | "ksh").then_some(interpreter)
 }
 
-/// The path `shell` execs as: itself when it contains a `/` and exists, its
-/// match on `PATH` when it is a bare name, else `None`.
+/// The path `shell` execs as: itself when it contains a `/` and exists, else
+/// the match on `PATH` for its base name, else `None`.
+///
+/// A path that does not exist still names a shell: `#!/bin/bash` on a system
+/// that installs bash somewhere else (NixOS and Guix have no `/bin/bash`, and
+/// `/bin/sh` there is bash in POSIX mode or something else entirely) is asking
+/// for bash, which `PATH` can still supply. Falling straight back to `/bin/sh`
+/// would run a bash test under different semantics — `$(…)` inheriting
+/// `set -e`, or no `[[` at all — and fail it for reasons it never wrote.
 fn shell_path(shell: &str) -> Option<String> {
-    if shell.contains('/') {
-        Path::new(shell).exists().then(|| shell.to_string())
-    } else {
-        which::which(shell)
-            .ok()
-            .and_then(|p| p.to_str().map(str::to_string))
+    if shell.contains('/') && Path::new(shell).exists() {
+        return Some(shell.to_string());
     }
+    let name = shell.rsplit_once('/').map_or(shell, |(_, base)| base);
+    which::which(name)
+        .ok()
+        .and_then(|p| p.to_str().map(str::to_string))
 }
 
-/// Resolve a shell name or path to an executable path, falling back to
-/// `/bin/sh` when the requested shell is not found.
+/// Resolve a shell name or path to an executable path, falling back to the
+/// same shell on `PATH` when a path names one that is not there, and to
+/// `/bin/sh` when the requested shell is not found at all.
 ///
 /// The answer is always a path, never a bare name: the runner execs it with
 /// `execv` (see [`crate::spawn`]), which does no `PATH` search, so a bare
@@ -164,8 +172,9 @@ pub(crate) fn resolve_shell(shell: &str) -> String {
 }
 
 /// The shell to run the script `source` under: the one its shebang names if
-/// that shell is installed, `/bin/sh` when it is not, and `bash` when the file
-/// carries no shebang this recognizes.
+/// that shell is installed (at the path it names, or else on `PATH`),
+/// `/bin/sh` when it is not, and `bash` when the file carries no shebang this
+/// recognizes.
 ///
 /// Derived from the script's *text*, not from its path. By the time the answer
 /// is needed the file has already been read whole and parsed
@@ -431,9 +440,18 @@ mod tests {
     fn script_shell_resolves_the_shell_its_shebang_names() {
         // The shebang decides, and the shell it names is used as written.
         assert_eq!(script_shell("#!/bin/sh\necho hi\n"), "/bin/sh");
-        // A recognized shell that is not installed falls back to /bin/sh,
-        // rather than failing the exec of every test in the file.
-        assert_eq!(script_shell("#!/no/such/bash\necho hi\n"), "/bin/sh");
+        // A shell that is not where the shebang says is still that shell: it
+        // is taken from PATH (no /bin/bash on NixOS), not swapped for /bin/sh.
+        assert_eq!(
+            script_shell("#!/no/such/bash\necho hi\n"),
+            which::which("bash").unwrap().to_str().unwrap()
+        );
+        // One that is nowhere at all falls back to /bin/sh, rather than
+        // failing the exec of every test in the file.
+        assert_eq!(
+            resolve_shell("/no/such/definitely-not-a-real-shell-xyz"),
+            "/bin/sh"
+        );
         // No shebang, or one naming something that is not a shell: bash.
         for source in ["echo hi\n", "#!/usr/bin/python3\nprint('hi')\n", ""] {
             assert_eq!(script_shell(source), resolve_shell("bash"), "{source:?}");

@@ -528,7 +528,9 @@ syntax is nobody's business.
 
 Each test runs under the shell its file's shebang asks for, falling back to
 `/bin/sh` when that shell isn't installed and to `bash` for files without a
-recognized shebang.
+recognized shebang. A shell that isn't at the path the shebang gives is looked
+for on `PATH` by name first, so `#!/bin/bash` still gets bash on a system that
+installs it elsewhere (NixOS, Guix).
 
 By default you get a progress bar while the run is in flight, a summary at the
 end, and a report for each failure. Add `-v` if you also want a PASS/FAIL line
