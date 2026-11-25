@@ -29,6 +29,7 @@
 //! condition := METRIC OP QTY | QTY OP METRIC | QTY OP METRIC OP QTY
 //!            | 'syscalls' ('in' | 'not in') set
 //!            | 'writes' 'in' set
+//!            | 'stdout' '=' PATH
 //! METRIC    := cpu | wall | mem | io_read | io_write | pids
 //! OP        := '<' | '<=' | '>' | '>='
 //! QTY       := number ('.' number)? UNIT?
@@ -40,6 +41,13 @@
 //! `mem`, `io_read` and `io_write`, and a bare whole number for `pids`. A
 //! chain (`2ms < cpu < 10ms`) must point the same way throughout and describe
 //! a non-empty range.
+//!
+//! `stdout = PATH` compares everything the test printed on stdout, byte for
+//! byte, against a snapshot file: `/absolute`, or `./relative` to the
+//! directory of the test file (not the invocation dir, unlike `writes`: the
+//! snapshot travels with the test, and which one is compared must not depend
+//! on where attest was run from). A missing snapshot is a violation, so an
+//! unrecorded one cannot pass in CI; `--update-snapshots` records it.
 //!
 //! Comments never reach the shell parser — brush drops them in the tokenizer
 //! — so a block is found by scanning the file's text ([`scan`]) and attached
@@ -181,6 +189,11 @@ pub struct Sample<'a> {
     /// The invocation dir, which a `writes` item spelled `./x` is relative
     /// to.
     pub project: &'a Path,
+    /// The test's `stdout.log`, which a `stdout` condition compares.
+    pub stdout: &'a Path,
+    /// The directory of the test file, which a `stdout` snapshot spelled
+    /// `./x` is relative to.
+    pub test_dir: &'a Path,
 }
 
 /// The syscalls a run was watched for and made: each number with how many
@@ -380,6 +393,9 @@ pub enum Kind {
     /// The paths the test may write under: each `/absolute` or `./relative`
     /// to the invocation dir, as written.
     Writes(Vec<String>),
+    /// The test's stdout is exactly the contents of a snapshot file:
+    /// `/absolute` or `./relative` to the test file's directory, as written.
+    Stdout(String),
 }
 
 impl Kind {
@@ -427,6 +443,95 @@ fn write_root(item: &str, project: &Path) -> PathBuf {
         None if item == "." => project.to_path_buf(),
         None => PathBuf::from(if item.is_empty() { "/" } else { item }),
     }
+}
+
+/// The file a `stdout` snapshot spelled `item` names: `./x` is `x` under the
+/// test file's directory, anything else is already absolute (the parse admits
+/// no other spelling).
+pub fn snapshot_path(item: &str, test_dir: &Path) -> PathBuf {
+    match item.strip_prefix("./") {
+        Some(rel) => test_dir.join(rel),
+        None => PathBuf::from(item),
+    }
+}
+
+/// Snapshots and outputs no bigger than this get a diff in the report; past
+/// it the report gives the line of the first difference only, since the diff
+/// needs both sides in memory whole and a log is as big as the test made it.
+pub const DIFF_INPUT_LIMIT: u64 = 256 * 1024;
+
+/// How many lines of a snapshot diff the report shows before it counts the
+/// rest.
+pub const DIFF_LINES: usize = 60;
+
+/// Where `a` and `b` first differ, as a 1-based line number (counted in
+/// `a`), or `None` if they are the same bytes. Compared a buffer at a time,
+/// so neither is ever read whole.
+pub fn first_difference(
+    a: impl std::io::Read,
+    b: impl std::io::Read,
+) -> std::io::Result<Option<usize>> {
+    use std::io::BufRead;
+    let mut a = std::io::BufReader::new(a);
+    let mut b = std::io::BufReader::new(b);
+    let mut line = 1;
+    loop {
+        let (x, y) = (a.fill_buf()?, b.fill_buf()?);
+        if x.is_empty() || y.is_empty() {
+            return Ok((x.len() != y.len()).then_some(line));
+        }
+        let n = x.len().min(y.len());
+        let same = x[..n].iter().zip(&y[..n]).position(|(p, q)| p != q);
+        let upto = same.unwrap_or(n);
+        line += memchr::memchr_iter(b'\n', &x[..upto]).count();
+        if same.is_some() {
+            return Ok(Some(line));
+        }
+        a.consume(n);
+        b.consume(n);
+    }
+}
+
+/// A unified diff from `expected` to `actual`, capped at [`DIFF_LINES`]
+/// lines, or `None` if either is bigger than [`DIFF_INPUT_LIMIT`] (or cannot
+/// be read).
+fn snapshot_diff(expected: &Path, actual: &Path, label: &str) -> Option<String> {
+    let read = |path: &Path, nofollow: bool| -> Option<Vec<u8>> {
+        use std::io::Read;
+        let file = if nofollow {
+            crate::overlay::open_nofollow(path).ok()?
+        } else {
+            std::fs::File::open(path).ok()?
+        };
+        let mut bytes = Vec::new();
+        file.take(DIFF_INPUT_LIMIT + 1)
+            .read_to_end(&mut bytes)
+            .ok()?;
+        (bytes.len() as u64 <= DIFF_INPUT_LIMIT).then_some(bytes)
+    };
+    let expected = read(expected, false)?;
+    let actual = read(actual, true)?;
+    let (expected, actual) = (
+        String::from_utf8_lossy(&expected),
+        String::from_utf8_lossy(&actual),
+    );
+    let diff = similar::TextDiff::from_lines(expected.as_ref(), actual.as_ref());
+    let text = diff
+        .unified_diff()
+        .context_radius(3)
+        .header(label, "stdout")
+        .to_string();
+    let lines: Vec<&str> = text.lines().collect();
+    let mut out = lines
+        .iter()
+        .take(DIFF_LINES)
+        .copied()
+        .collect::<Vec<_>>()
+        .join("\n");
+    if lines.len() > DIFF_LINES {
+        out.push_str(&format!("\n... ({} more lines)", lines.len() - DIFF_LINES));
+    }
+    Some(out)
 }
 
 /// One condition of a decorator block, with where it was written: the report
@@ -530,6 +635,45 @@ impl Condition {
                     Detail::Set { offenders },
                 )
             }
+            Kind::Stdout(item) => {
+                let snapshot = snapshot_path(item, sample.test_dir);
+                let detail = |diff| Detail::Snapshot {
+                    snapshot: snapshot.clone(),
+                    actual: sample.stdout.to_path_buf(),
+                    diff,
+                };
+                // The log sits in the context dir, which the test had live:
+                // whatever stands at its name is not followed anywhere.
+                let log = match crate::overlay::open_nofollow(sample.stdout) {
+                    Ok(log) => log,
+                    Err(e) => {
+                        return violated(
+                            format!("could not read the test's stdout: {e}"),
+                            detail(None),
+                        );
+                    }
+                };
+                let expected = match std::fs::File::open(&snapshot) {
+                    Ok(f) => f,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        return violated(
+                            format!("no snapshot at {item} (--update-snapshots records it)"),
+                            detail(None),
+                        );
+                    }
+                    Err(e) => {
+                        return violated(format!("could not read {item}: {e}"), detail(None));
+                    }
+                };
+                match first_difference(expected, log) {
+                    Ok(None) => Verdict::Ok,
+                    Ok(Some(line)) => violated(
+                        format!("stdout differs from {item} at line {line}"),
+                        detail(snapshot_diff(&snapshot, sample.stdout, item)),
+                    ),
+                    Err(e) => violated(format!("could not compare with {item}: {e}"), detail(None)),
+                }
+            }
         }
     }
 }
@@ -567,6 +711,18 @@ pub enum Detail<'a> {
     /// Every syscall made or path written that the set did not admit, in
     /// full; the message spells only the first few.
     Set { offenders: Vec<String> },
+    /// A `stdout` condition that did not hold: its snapshot was missing,
+    /// unreadable or different from what the test printed.
+    Snapshot {
+        /// The snapshot file, resolved.
+        snapshot: PathBuf,
+        /// Where the output the test printed is: its `stdout.log`, or the
+        /// copy of it `--update-snapshots` keeps past the end of the run.
+        actual: PathBuf,
+        /// A unified diff from the snapshot to the output, when both exist
+        /// and are small enough to diff (see [`DIFF_INPUT_LIMIT`]).
+        diff: Option<String>,
+    },
 }
 
 /// One `#attest(...)` block: where it sits in the file and what it asserts.
@@ -836,6 +992,32 @@ fn parse_condition(text: &str) -> Result<Kind, String> {
             }
         }
         return Ok(Kind::Writes(items));
+    }
+    if let Some(rest) = strip_word(text, "stdout") {
+        let path = rest
+            .strip_prefix('=')
+            .ok_or_else(|| "expected `=` after `stdout`, as in `stdout = ./help.out`".to_string())?
+            .trim();
+        if path.is_empty() {
+            return Err("expected a snapshot file after `stdout =`".to_string());
+        }
+        // Explicitly relative, like a `writes` item — but to the test file's
+        // directory, since that is where the snapshot lives beside it.
+        if !(path.starts_with('/') || path.starts_with("./")) {
+            return Err(format!(
+                "`{path}` must be an absolute path or start with `./` (relative to the test file)"
+            ));
+        }
+        if path.ends_with('/') {
+            return Err(format!("`{path}` names a directory, not a snapshot file"));
+        }
+        if Path::new(path)
+            .components()
+            .any(|c| c == std::path::Component::ParentDir)
+        {
+            return Err(format!("`{path}` must not contain `..`"));
+        }
+        return Ok(Kind::Stdout(path.to_string()));
     }
     parse_quantity_condition(text)
 }
@@ -1137,6 +1319,8 @@ mod tests {
             syscalls: None,
             writes: None,
             project: Path::new("/proj"),
+            stdout: Path::new("/nonexistent/stdout.log"),
+            test_dir: Path::new("/proj/tests"),
         }
     }
 
@@ -1668,6 +1852,109 @@ testX() {
             d.conditions[0].check(&sample_of(Duration::ZERO, None)),
             Verdict::Unmeasured(Measure::Writes)
         ));
+    }
+
+    #[test]
+    fn stdout_conditions_parse() {
+        let d = one("#attest(stdout = ./snapshots/help.out, stdout=/abs/x)");
+        assert_eq!(
+            d.conditions[0].kind,
+            Kind::Stdout("./snapshots/help.out".into())
+        );
+        assert_eq!(d.conditions[1].kind, Kind::Stdout("/abs/x".into()));
+        for (text, says) in [
+            ("stdout ./x", "expected `=`"),
+            ("stdout =", "expected a snapshot file"),
+            (
+                "stdout = help.out",
+                "must be an absolute path or start with `./`",
+            ),
+            ("stdout = ./a/../b", "must not contain `..`"),
+            ("stdout = ./snapshots/", "names a directory"),
+        ] {
+            let err = scan(&format!("#attest({text})")).unwrap_err();
+            assert!(err.message.contains(says), "{text}: {err}");
+        }
+        // `./` is the test file's directory, not the invocation dir.
+        assert_eq!(
+            snapshot_path("./s/help.out", Path::new("/proj/tests")),
+            Path::new("/proj/tests/s/help.out")
+        );
+        assert_eq!(
+            snapshot_path("/abs/x", Path::new("/proj/tests")),
+            Path::new("/abs/x")
+        );
+    }
+
+    #[test]
+    fn stdout_condition_is_checked_against_its_snapshot() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("stdout.log");
+        std::fs::write(&log, "one\ntwo\nthree\n").unwrap();
+        std::fs::write(dir.path().join("same.out"), "one\ntwo\nthree\n").unwrap();
+        std::fs::write(dir.path().join("other.out"), "one\n2\nthree\n").unwrap();
+        std::fs::write(dir.path().join("short.out"), "one\ntwo\n").unwrap();
+        let mut s = sample_of(Duration::ZERO, None);
+        s.stdout = &log;
+        s.test_dir = dir.path();
+
+        let d = one(
+            "#attest(stdout = ./same.out, stdout = ./other.out, stdout = ./short.out, stdout = ./missing.out)",
+        );
+        assert!(matches!(d.conditions[0].check(&s), Verdict::Ok));
+
+        let Verdict::Violated(v) = d.conditions[1].check(&s) else {
+            panic!("expected a violation");
+        };
+        assert_eq!(v.message, "stdout differs from ./other.out at line 2");
+        let Detail::Snapshot {
+            snapshot,
+            actual,
+            diff,
+        } = &v.detail
+        else {
+            panic!("expected a snapshot detail: {:?}", v.detail);
+        };
+        assert_eq!(snapshot, &dir.path().join("other.out"));
+        assert_eq!(actual, &log);
+        let diff = diff.as_deref().expect("a small output is diffed");
+        assert!(diff.contains("-2\n+two"), "{diff}");
+        assert!(diff.starts_with("--- ./other.out\n+++ stdout"), "{diff}");
+
+        // A prefix of the output is not the output.
+        let Verdict::Violated(v) = d.conditions[2].check(&s) else {
+            panic!("expected a violation");
+        };
+        assert_eq!(v.message, "stdout differs from ./short.out at line 3");
+
+        // An unrecorded snapshot fails rather than passing vacuously.
+        let Verdict::Violated(v) = d.conditions[3].check(&s) else {
+            panic!("expected a violation");
+        };
+        assert!(
+            v.message.starts_with("no snapshot at ./missing.out"),
+            "{}",
+            v.message
+        );
+        assert!(matches!(v.detail, Detail::Snapshot { diff: None, .. }));
+
+        // A log the test swapped for a symlink is not followed.
+        let link = dir.path().join("link.log");
+        std::os::unix::fs::symlink(dir.path().join("same.out"), &link).unwrap();
+        s.stdout = &link;
+        assert!(matches!(d.conditions[0].check(&s), Verdict::Violated(_)));
+    }
+
+    #[test]
+    fn first_difference_counts_lines_across_buffers() {
+        let a = "x\n".repeat(10_000) + "a";
+        let b = "x\n".repeat(10_000) + "b";
+        assert_eq!(
+            first_difference(a.as_bytes(), b.as_bytes()).unwrap(),
+            Some(10_001)
+        );
+        assert_eq!(first_difference(a.as_bytes(), a.as_bytes()).unwrap(), None);
+        assert_eq!(first_difference(&b""[..], &b"x"[..]).unwrap(), Some(1));
     }
 
     #[test]

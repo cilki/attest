@@ -182,6 +182,12 @@ struct Cli {
     #[arg(long)]
     add_decorators: bool,
 
+    /// Record what each test printed into the `#attest(stdout = …)` snapshot
+    /// it did not match (or that does not exist yet) instead of failing the
+    /// test. Under --repeat, a snapshot is only written when every run agrees
+    #[arg(long)]
+    update_snapshots: bool,
+
     /// Enable debug logging
     #[arg(short = 'd', long)]
     debug: bool,
@@ -700,6 +706,13 @@ fn main() -> anyhow::Result<()> {
                 })
                 .collect::<anyhow::Result<Vec<_>>>()?;
 
+            // Where `--update-snapshots` keeps each output it is to record: it
+            // outlives the run, unlike the contexts the outputs are in.
+            let staging = if cli.update_snapshots {
+                Some(runner::private_temp_dir()?)
+            } else {
+                None
+            };
             let config = runner::RunConfig {
                 parallel: cli.parallel,
                 bail: cli.bail,
@@ -712,6 +725,7 @@ fn main() -> anyhow::Result<()> {
                 timeout: cli.timeout,
                 fuzz: cli.fuzz,
                 update_decorators: cli.update_decorators,
+                update_snapshots: staging.as_ref().map(|d| d.path().to_path_buf()),
             };
 
             let results = runner::run_all_tests(all_tests, &config)?;
@@ -729,6 +743,11 @@ fn main() -> anyhow::Result<()> {
                 }
                 let applied = decorate::apply(edits);
                 decorate::print_summary(&applied, cli.json);
+            }
+            if let Some(staging) = &staging {
+                let writes = decorate::plan_snapshots(&results, staging.path());
+                let written = decorate::write_snapshots(writes);
+                decorate::print_snapshot_summary(&written, cli.json);
             }
         }
     }

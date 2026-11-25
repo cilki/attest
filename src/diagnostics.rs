@@ -145,6 +145,18 @@ fn violations_report(result: &TestResult, colored: bool) -> String {
             }
             out.push('\n');
         }
+        // A snapshot's diff follows the snippet. Both sides are whatever the
+        // test printed or the snapshot holds, so every line is escaped the
+        // way a name is: neither gets to move the cursor over the report.
+        if let crate::decorator::Detail::Snapshot {
+            diff: Some(diff), ..
+        } = &violation.detail
+        {
+            for line in diff.lines() {
+                let _ = writeln!(out, "  {}", crate::output::escape_label(line));
+            }
+            out.push('\n');
+        }
     }
     out
 }
@@ -309,7 +321,10 @@ fn read_capped_line(
 ) -> std::io::Result<bool> {
     use std::io::{BufRead, Read};
     line.clear();
-    let n = reader.by_ref().take(MAX_LINE as u64).read_until(b'\n', line)?;
+    let n = reader
+        .by_ref()
+        .take(MAX_LINE as u64)
+        .read_until(b'\n', line)?;
     if line.last() == Some(&b'\n') {
         line.pop();
     } else if n == MAX_LINE {

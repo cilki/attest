@@ -181,6 +181,17 @@
   mapped onto the file's lines in `parse_conditions`; a chain written across
   lines has its two literals on two lines, which is why the position is per
   bound. That literal is the whole of what `--update-decorators` rewrites.
+  `stdout = PATH` (`Kind::Stdout`, the path `/absolute` or `./relative` to
+  the *test file's* directory — `snapshot_path` — not the invocation dir like
+  `writes`, since the snapshot travels with the test; no `..`, no trailing
+  `/`) compares `Sample::stdout`, the context's `stdout.log` opened through
+  `open_nofollow`, with the snapshot a buffer at a time (`first_difference`,
+  which also gives the line of the first difference), so neither is read
+  whole. It is never `Unmeasured`: there is always a stdout, and a missing
+  snapshot is a violation so an unrecorded one cannot pass in CI. Its
+  `Detail::Snapshot` holds the resolved snapshot, where the output is
+  (`actual`) and a unified diff (`similar`, capped at `DIFF_LINES`) built only
+  when both sides are under `DIFF_INPUT_LIMIT`.
   `Measure` is the per-measure identity behind `warn_unmeasured`: the six
   metrics plus `Syscalls` and `Writes`, each with the source that failed to
   report it.
@@ -213,6 +224,17 @@
   right-to-left so no edit moves another, and `fs::write`s in place so the
   inode and the `+x` bit survive. The summary lists each edit with the file
   relative to the cwd, on stdout, or on stderr under `--json`.
+  `--update-snapshots` lives here too, but writes no test file:
+  `plan_snapshots` keys every run whose commands succeeded by the snapshot
+  file each of its `stdout` conditions names, and writes one only when every
+  run agrees — a run that matched it beside one that did not, two outputs
+  that differ, or an output the runner could not keep is a warning and no
+  write, since a flaky output must not be enshrined. The output it writes from
+  is the copy the runner kept in `RunConfig::update_snapshots` (the run's
+  contexts are gone by then); `write_snapshots` creates the directories and
+  copies it in, and `print_snapshot_summary` lists what was recorded.
+  `plan_updates` skips a `Detail::Snapshot`: it is this flag's, not
+  `--update-decorators`'.
 - `src/runner.rs` - For each test: forks a child (through `spawn::Spawn`,
   not `std::process::Command` — see `src/spawn.rs`) that execs `<shell> -c`
   (the shell the file's own parse settled on) with the original
@@ -281,7 +303,11 @@
   `RunConfig::update_decorators` a violation is recorded but the outcome
   stays `Pass` — the run exists to find the right bounds — unless it is one
   `decorate::updatable` says no edit can fix (a set condition, a bound
-  nothing satisfies), since that one stays broken in the file. `TestResult::test`
+  nothing satisfies), since that one stays broken in the file. Under
+  `RunConfig::update_snapshots` a `stdout` violation is excused the same way,
+  once its output has been copied into that directory (`stage_output`, which
+  repoints the detail's `actual` at the copy) — the context is removed before
+  `decorate::plan_snapshots` gets to read it. `TestResult::test`
   is the function's name as written (the display name may be qualified and
   numbered), which is what `decorate` keys additions by, and
   `TestResult::file` is the parse it ran from — the failure report renders
@@ -594,7 +620,10 @@ and the README's "Decorators"). `syscalls in`/`not in {…}` asserts on the
 system calls the test's whole tree made (watched through seccomp user
 notification, the shell's startup included), `writes in {…}` on the paths
 its filesystem delta touched (`/absolute` or `./relative` to the invocation
-dir); `hosts in {…}` is rejected until enforced.
+dir), `stdout = PATH` on the test's stdout matching a snapshot file byte for
+byte (`/absolute` or `./relative` to the test file's directory);
+`hosts in {…}` is rejected until enforced. `--update-snapshots` records the
+snapshots a finished run did not match.
 `--add-decorators` writes such a block, and `--update-decorators` rewrites
 a bound's number when the run breaks it (a set condition has none, and is
 left alone with a warning).
@@ -658,6 +687,9 @@ left alone with a warning).
   `mem` and `pids` is inserted above every test that has none. Both fold
   `--repeat`, write once after a finished run, and are independent (see
   `src/decorate.rs`)
+- `--update-snapshots` — a violated `stdout = PATH` condition does not fail
+  the test; after a finished run each such snapshot is written from the
+  output, if every run of it agreed
 - `-d`, `--debug` — enable debug logging
 
 ## Building and running

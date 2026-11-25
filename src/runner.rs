@@ -521,6 +521,11 @@ pub struct RunConfig {
     /// `decorate::plan_updates` rewrites them from the violations afterwards.
     /// A violation it cannot rewrite (`decorate::updatable`) still fails.
     pub update_decorators: bool,
+    /// Set under `--update-snapshots`: a directory that outlives the run,
+    /// where the output of each test that broke a `stdout` condition is kept
+    /// for `decorate::plan_snapshots` to write. Such a violation is recorded
+    /// but does not fail the test.
+    pub update_snapshots: Option<PathBuf>,
 }
 
 /// Run-wide isolation state shared by every spawned test.
@@ -824,7 +829,7 @@ pub fn run_all_tests<'a>(
 ///
 /// This narrows the mode, and can only ever narrow it: `mkdir(2)` still
 /// applies the umask, so a stricter umask stays in force.
-fn private_temp_dir() -> std::io::Result<tempfile::TempDir> {
+pub fn private_temp_dir() -> std::io::Result<tempfile::TempDir> {
     tempfile::Builder::new()
         .permissions(std::fs::Permissions::from_mode(0o700))
         .tempdir()
@@ -1108,12 +1113,20 @@ fn build_result<'a>(
         } else {
             None
         };
+        let stdout_log = pending.context.join("stdout.log");
+        let test_dir = pending
+            .file
+            .canonical_path
+            .parent()
+            .unwrap_or(Path::new("/"));
         let sample = decorator::Sample {
             wall: duration,
             resources: resources.as_ref(),
             syscalls: syscalls.as_ref(),
             writes: writes.as_deref(),
             project: &env.invocation_dir,
+            stdout: &stdout_log,
+            test_dir,
         };
         for condition in conditions {
             match condition.check(&sample) {
@@ -1122,14 +1135,47 @@ fn build_result<'a>(
                 decorator::Verdict::Unmeasured(measure) => warn_unmeasured(measure),
             }
         }
+        // `--update-snapshots` writes the output after the run, and the
+        // context it is in is gone by then: keep a copy. A snapshot whose
+        // copy could not be kept cannot be recorded, so it is not excused.
+        let mut staged = vec![false; violations.len()];
+        if let Some(staging) = &config.update_snapshots {
+            for (v, staged) in violations.iter_mut().zip(&mut staged) {
+                if let decorator::Detail::Snapshot { actual, .. } = &mut v.detail {
+                    let name = format!(
+                        "{}-{}-{}",
+                        pending
+                            .context
+                            .file_name()
+                            .unwrap_or_default()
+                            .to_string_lossy(),
+                        v.condition.line,
+                        v.condition.span.start
+                    );
+                    match stage_output(actual, &staging.join(name)) {
+                        Ok(copy) => {
+                            *actual = copy;
+                            *staged = true;
+                        }
+                        Err(e) => errln!(
+                            "warning: {}: could not keep the output to record it: {e}",
+                            pending.name
+                        ),
+                    }
+                }
+            }
+        }
         // A run that exists to find the right bounds is not failed by the
         // wrong ones; the violations are what it came for. Only by the ones
         // it can rewrite, though: a `syscalls`/`writes` condition, or a bound
         // nothing satisfies, is left as written, so excusing it would let the
-        // run pass on a condition that is still broken.
-        let excused =
-            |v: &decorator::Violation| config.update_decorators && crate::decorate::updatable(v);
-        if !violations.iter().all(excused) {
+        // run pass on a condition that is still broken. The same goes for a
+        // snapshot under `--update-snapshots`.
+        let excused = |(v, staged): (&decorator::Violation, &bool)| match v.detail {
+            decorator::Detail::Snapshot { .. } => *staged,
+            _ => config.update_decorators && crate::decorate::updatable(v),
+        };
+        if !violations.iter().zip(&staged).all(excused) {
             outcome = Outcome::Fail;
         }
     }
@@ -1147,6 +1193,15 @@ fn build_result<'a>(
     }
     // pending drops here: a reaped child skips kill/wait, cgroup drops
     // removing the cgroup directory.
+}
+
+/// Copy a test's stdout log to `to`, without following a symlink the test
+/// left at its name, and return where the copy is.
+fn stage_output(log: &Path, to: &Path) -> std::io::Result<PathBuf> {
+    let mut from = overlay::open_nofollow(log)?;
+    let mut copy = std::fs::File::create_new(to)?;
+    std::io::copy(&mut from, &mut copy)?;
+    Ok(to.to_path_buf())
 }
 
 /// Say once per run, per metric, that conditions on it are going unchecked.
@@ -1857,6 +1912,70 @@ mod tests {
         assert_eq!(r.violations.len(), 2, "{:?}", r.violations);
         assert_eq!(r.outcome, Outcome::Fail);
         assert!(r.commands_succeeded());
+    }
+
+    #[test]
+    fn a_stdout_condition_compares_what_the_test_printed() {
+        let tmp = TempDir::new().unwrap();
+        fs::create_dir(tmp.path().join("snap")).unwrap();
+        fs::write(tmp.path().join("snap/hello.out"), "hello\nworld\n").unwrap();
+        let script = "#attest(stdout = ./snap/hello.out)\ntest_ok() {\n  echo hello; echo world\n}\n\
+                      #attest(stdout = ./snap/hello.out)\ntest_bad() {\n  echo hello; echo there\n}\n";
+        let Some(r) = run_script(tmp.path(), script, "test_ok", &RunConfig::default()) else {
+            return;
+        };
+        assert_eq!(r.outcome, Outcome::Pass, "{:?}", r.violations);
+        let r = run_script(tmp.path(), script, "test_bad", &RunConfig::default()).unwrap();
+        assert_eq!(r.outcome, Outcome::Fail);
+        assert!(r.commands_succeeded());
+        assert_eq!(
+            r.violations[0].message,
+            "stdout differs from ./snap/hello.out at line 2"
+        );
+        let decorator::Detail::Snapshot { diff, .. } = &r.violations[0].detail else {
+            panic!("expected a snapshot");
+        };
+        assert!(
+            diff.as_deref().unwrap().contains("-world\n+there"),
+            "{diff:?}"
+        );
+    }
+
+    #[test]
+    fn under_update_snapshots_the_output_is_kept_and_written_after_the_run() {
+        let tmp = TempDir::new().unwrap();
+        let staging = private_temp_dir().unwrap();
+        let config = RunConfig {
+            update_snapshots: Some(staging.path().to_path_buf()),
+            ..Default::default()
+        };
+        let script = "#attest(stdout = ./snap/new.out)\ntest_x() {\n  echo recorded\n}\n\
+                      #attest(stdout = ./snap/flaky.out)\ntest_flaky() {\n  cat /proc/sys/kernel/random/uuid\n}\n";
+        let Some(r) = run_script(tmp.path(), script, "test_x", &config) else {
+            return;
+        };
+        // A missing snapshot is excused under the flag, and nothing is
+        // written while the run is still going.
+        assert_eq!(r.outcome, Outcome::Pass, "{:?}", r.violations);
+        assert!(r.violations[0].message.starts_with("no snapshot at"));
+        assert!(!tmp.path().join("snap").exists());
+
+        let writes =
+            crate::decorate::plan_snapshots(std::slice::from_ref(&r.result), staging.path());
+        let written = crate::decorate::write_snapshots(writes);
+        let snapshot = tmp.path().canonicalize().unwrap().join("snap/new.out");
+        assert_eq!(written, vec![snapshot.clone()]);
+        assert_eq!(fs::read_to_string(&snapshot).unwrap(), "recorded\n");
+
+        // Two runs that disagree are not enshrined.
+        let a = run_script(tmp.path(), script, "test_flaky", &config).unwrap();
+        let b = run_script(tmp.path(), script, "test_flaky", &config).unwrap();
+        let both = [a.result, b.result];
+        assert!(crate::decorate::plan_snapshots(&both, staging.path()).is_empty());
+
+        // Without the flag, nothing is kept and the test fails.
+        let r = run_script(tmp.path(), script, "test_flaky", &RunConfig::default()).unwrap();
+        assert_eq!(r.outcome, Outcome::Fail);
     }
 
     #[test]
