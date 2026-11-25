@@ -591,34 +591,24 @@ fn write_lossy(
     buf: &mut [u8],
     len: usize,
 ) -> Result<usize, std::fmt::Error> {
-    let mut start = 0;
-    while start < len {
-        let e = match std::str::from_utf8(&buf[start..len]) {
-            Ok(text) => {
-                f.write_str(text)?;
-                start = len;
-                break;
-            }
-            Err(e) => e,
-        };
-        let good = e.valid_up_to();
-        if good > 0 {
-            // Valid by construction: `valid_up_to` is where it stops being so.
-            f.write_str(std::str::from_utf8(&buf[start..start + good]).unwrap_or_default())?;
-            start += good;
-        }
-        match e.error_len() {
-            // Invalid however the log continues, so it is reported now.
-            Some(bad) => {
-                f.write_str("\u{fffd}")?;
-                start += bad;
-            }
-            // Cut short by the end of the chunk: hold it for the next one.
-            None => break,
+    let mut held = 0;
+    let mut chunks = buf[..len].utf8_chunks().peekable();
+    while let Some(chunk) = chunks.next() {
+        f.write_str(chunk.valid())?;
+        let bad = chunk.invalid();
+        // Only the last sequence can be cut short by the end of the chunk,
+        // and only one that is a prefix of a character is held for the next;
+        // anything else is invalid however the log continues.
+        let truncated = chunks.peek().is_none()
+            && std::str::from_utf8(bad).is_err_and(|e| e.error_len().is_none());
+        if truncated {
+            held = bad.len();
+        } else if !bad.is_empty() {
+            f.write_str("\u{fffd}")?;
         }
     }
-    buf.copy_within(start..len, 0);
-    Ok(len - start)
+    buf.copy_within(len - held..len, 0);
+    Ok(held)
 }
 
 /// A test's `--strace` logs as `{"<cmd>": "<log>"}`, read from the

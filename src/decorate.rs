@@ -40,10 +40,20 @@ pub enum EditKind {
         literal: Literal,
         new: String,
         /// The condition as it was and as it will be, for the summary.
-        condition: (String, String),
+        summary: String,
     },
     /// Insert `text` as a new line above `line` (1-based).
     Insert { line: usize, text: String },
+}
+
+impl EditKind {
+    /// The 1-based line the edit is at, in the file as it was parsed.
+    fn line(&self) -> usize {
+        match self {
+            EditKind::Replace { literal, .. } => literal.line,
+            EditKind::Insert { line, .. } => *line,
+        }
+    }
 }
 
 /// The bound that admits every one of `samples` with headroom, in the base
@@ -192,7 +202,7 @@ pub fn plan_updates(results: &[TestResult]) -> Vec<Edit> {
                 kind: EditKind::Replace {
                     literal: bound.literal.clone(),
                     new,
-                    condition: (before, after),
+                    summary: format!("{before}  ->  {after}"),
                 },
             })
         })
@@ -300,19 +310,12 @@ pub fn plan_additions(results: &[TestResult]) -> Vec<Edit> {
     edits
 }
 
-/// An edit that was written, for the summary.
-pub struct Applied {
-    pub path: PathBuf,
-    pub line: usize,
-    pub added: bool,
-    pub what: String,
-}
-
-/// Write `edits` into their files. Every edit of a file is applied to one
-/// read of it, bottom-up, and the file is written back once; a file whose
-/// text no longer has an update's old literal where the parse put it has
-/// changed since, and is left alone with a warning rather than guessed at.
-pub fn apply(edits: Vec<Edit>) -> Vec<Applied> {
+/// Write `edits` into their files and return the ones that were written,
+/// top-down within each file. Every edit of a file is applied to one read of
+/// it, bottom-up, and the file is written back once; a file whose text no
+/// longer has an update's old literal where the parse put it has changed
+/// since, and is left alone with a warning rather than guessed at.
+pub fn apply(edits: Vec<Edit>) -> Vec<Edit> {
     let mut by_file: BTreeMap<PathBuf, Vec<EditKind>> = BTreeMap::new();
     for edit in edits {
         by_file.entry(edit.path).or_default().push(edit.kind);
@@ -321,14 +324,18 @@ pub fn apply(edits: Vec<Edit>) -> Vec<Applied> {
     let mut applied = Vec::new();
     for (path, mut kinds) in by_file {
         match apply_to_file(&path, &mut kinds) {
-            Ok(done) => applied.extend(done),
+            Ok(()) => applied.extend(kinds.into_iter().map(|kind| Edit {
+                path: path.clone(),
+                kind,
+            })),
             Err(e) => errln!("warning: {}: {e}; not updated", path.display()),
         }
     }
     applied
 }
 
-fn apply_to_file(path: &Path, kinds: &mut [EditKind]) -> anyhow::Result<Vec<Applied>> {
+/// Apply `kinds` to the file at `path`, leaving them sorted top-down.
+fn apply_to_file(path: &Path, kinds: &mut [EditKind]) -> anyhow::Result<()> {
     let text = std::fs::read_to_string(path)?;
     // Keep the file's own line endings out of the arithmetic: lines are
     // split on `\n` and joined back with it, so a `\r` stays on its line.
@@ -364,44 +371,27 @@ fn apply_to_file(path: &Path, kinds: &mut [EditKind]) -> anyhow::Result<Vec<Appl
         }
     }
 
-    let mut applied = Vec::new();
     for kind in kinds.iter().rev() {
         match kind {
-            EditKind::Replace {
-                literal,
-                new,
-                condition,
-            } => {
+            EditKind::Replace { literal, new, .. } => {
                 lines[literal.line - 1].replace_range(literal.span.clone(), new);
-                applied.push(Applied {
-                    path: path.to_path_buf(),
-                    line: literal.line,
-                    added: false,
-                    what: format!("{}  ->  {}", condition.0, condition.1),
-                });
             }
-            EditKind::Insert { line, text } => {
-                lines.insert(line - 1, text.clone());
-                applied.push(Applied {
-                    path: path.to_path_buf(),
-                    line: *line,
-                    added: true,
-                    what: format!("+ {}", text.trim_start()),
-                });
-            }
+            EditKind::Insert { line, text } => lines.insert(line - 1, text.clone()),
         }
     }
     // `fs::write` truncates in place, so the file keeps its inode and mode
     // — an executable test file stays executable.
     std::fs::write(path, lines.join("\n"))?;
-    applied.reverse();
-    Ok(applied)
+    Ok(())
 }
 
 /// Report what was written. On stdout, where the run's own summary went, or
 /// on stderr under `--json` so the JSONL stays parseable.
-pub fn print_summary(applied: &[Applied], json: bool) {
-    let added = applied.iter().filter(|a| a.added).count();
+pub fn print_summary(applied: &[Edit], json: bool) {
+    let added = applied
+        .iter()
+        .filter(|a| matches!(a.kind, EditKind::Insert { .. }))
+        .count();
     let updated = applied.len() - added;
     let files = applied
         .iter()
@@ -441,7 +431,11 @@ pub fn print_summary(applied: &[Applied], json: bool) {
             .unwrap_or(&a.path)
             .to_string_lossy();
         let path = crate::output::escape_label(&shown);
-        out.push_str(&format!("  {path}:{}  {}\n", a.line, a.what));
+        let what = match &a.kind {
+            EditKind::Replace { summary, .. } => summary.clone(),
+            EditKind::Insert { text, .. } => format!("+ {}", text.trim_start()),
+        };
+        out.push_str(&format!("  {path}:{}  {what}\n", a.kind.line()));
     }
     if json {
         errln!("{}", out.trim_end());
@@ -596,7 +590,7 @@ mod tests {
                 text: old.into(),
             },
             new: new.into(),
-            condition: (format!("cpu < {old}"), format!("cpu < {new}")),
+            summary: format!("cpu < {old}  ->  cpu < {new}"),
         }
     }
 
@@ -630,7 +624,7 @@ mod tests {
         let EditKind::Replace {
             literal,
             new,
-            condition,
+            summary,
         } = &edits[0].kind
         else {
             panic!()
@@ -639,7 +633,7 @@ mod tests {
         assert_eq!(literal.text, "10ms");
         // max 14ms × 1.25 = 17.5ms → 18ms.
         assert_eq!(new, "18ms");
-        assert_eq!(condition.1, "cpu < 18ms");
+        assert_eq!(summary, "cpu < 10ms  ->  cpu < 18ms");
     }
 
     #[test]
@@ -750,7 +744,7 @@ mod tests {
             "# attest(cpu < 2ms)\ntest_a() {\n\ttrue\n}\n\n# attest(cpu < 16ms)\ntest_b() {\n\ttrue\n}\n\n  # attest(pids <= 2)\n  test_c() {\n\ttrue\n}\n"
         );
         // Reported top-down, at the line numbers of the file as it was.
-        let lines: Vec<usize> = applied.iter().map(|a| a.line).collect();
+        let lines: Vec<usize> = applied.iter().map(|a| a.kind.line()).collect();
         assert_eq!(lines, [1, 5, 10]);
     }
 
