@@ -21,7 +21,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
-use crate::decorator::{Bound, Condition, Detail, Literal, Metric, Unit, Violation};
+use crate::decorator::{
+    Bound, Condition, Detail, Kind, Literal, Metric, Unit, Violation, first_difference,
+    snapshot_path,
+};
 use crate::output::{errln, outln};
 use crate::parser::TestFile;
 use crate::runner::TestResult;
@@ -127,7 +130,7 @@ pub fn updatable(v: &Violation) -> bool {
             bound,
             upper,
         } => bound_for(metric.unit(), *upper, bound.inclusive, &[*measured]).is_some(),
-        Detail::Set { .. } => false,
+        Detail::Set { .. } | Detail::Snapshot { .. } => false,
     }
 }
 
@@ -143,6 +146,10 @@ pub fn plan_updates(results: &[TestResult]) -> Vec<Edit> {
     let mut unwritable: BTreeSet<(PathBuf, usize, &str)> = BTreeSet::new();
     for result in results {
         for v in &result.violations {
+            // A snapshot is `--update-snapshots`' to record, not this flag's.
+            if matches!(v.detail, Detail::Snapshot { .. }) {
+                continue;
+            }
             // A set condition has no number to loosen: which syscalls or
             // paths a test may use is a decision, not a measurement, so the
             // violation is reported and the condition left as written.
@@ -446,6 +453,144 @@ pub fn print_summary(applied: &[Edit], json: bool) {
 
 fn plural(n: usize) -> &'static str {
     if n == 1 { "" } else { "s" }
+}
+
+/// One snapshot `--update-snapshots` writes: the file, and the copy of the
+/// output the runner kept for it (see `RunConfig::update_snapshots`).
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct SnapshotWrite {
+    pub snapshot: PathBuf,
+    pub from: PathBuf,
+}
+
+/// The snapshots `--update-snapshots` writes: each one a `stdout` condition
+/// was broken on, from what the test printed.
+///
+/// Every run whose commands succeeded counts, keyed by the snapshot file, so
+/// `--repeat` — or two tests naming the same file — has to agree on what goes
+/// in it: a run that matched the snapshot beside one that did not, or two
+/// runs that printed different things, are a flaky output that is not to be
+/// enshrined, and the snapshot is left as it is with a warning. So is one
+/// whose output a run could not keep (it is not under `staging`).
+pub fn plan_snapshots(results: &[TestResult], staging: &Path) -> Vec<SnapshotWrite> {
+    #[derive(Default)]
+    struct Runs {
+        matched: bool,
+        lost: bool,
+        outputs: Vec<PathBuf>,
+    }
+    let mut by_snapshot: BTreeMap<PathBuf, Runs> = BTreeMap::new();
+    for result in results {
+        if !result.commands_succeeded() {
+            continue;
+        }
+        let test_dir = result
+            .file
+            .canonical_path
+            .parent()
+            .unwrap_or(Path::new("/"));
+        for condition in result.file.conditions_of(result.test) {
+            let Kind::Stdout(item) = &condition.kind else {
+                continue;
+            };
+            let runs = by_snapshot
+                .entry(snapshot_path(item, test_dir))
+                .or_default();
+            let broken = result
+                .violations
+                .iter()
+                .find(|v| std::ptr::eq(v.condition, condition));
+            match broken.map(|v| &v.detail) {
+                None => runs.matched = true,
+                Some(Detail::Snapshot { actual, .. }) if actual.starts_with(staging) => {
+                    runs.outputs.push(actual.clone())
+                }
+                Some(_) => runs.lost = true,
+            }
+        }
+    }
+
+    let mut writes = Vec::new();
+    for (snapshot, runs) in by_snapshot {
+        let Some(first) = runs.outputs.first() else {
+            continue;
+        };
+        let agree = !runs.matched
+            && !runs.lost
+            && runs.outputs[1..]
+                .iter()
+                .all(|other| same_contents(first, other).unwrap_or(false));
+        if !agree {
+            errln!(
+                "warning: {}: the runs printed different output; snapshot not recorded",
+                snapshot.display()
+            );
+            continue;
+        }
+        writes.push(SnapshotWrite {
+            snapshot,
+            from: first.clone(),
+        });
+    }
+    writes
+}
+
+fn same_contents(a: &Path, b: &Path) -> std::io::Result<bool> {
+    Ok(first_difference(std::fs::File::open(a)?, std::fs::File::open(b)?)?.is_none())
+}
+
+/// Write each snapshot from its kept output, creating the directories it is
+/// in, and return the ones written. A failure is a warning: the rest are
+/// still written.
+pub fn write_snapshots(writes: Vec<SnapshotWrite>) -> Vec<PathBuf> {
+    let mut written = Vec::new();
+    for w in writes {
+        let result = (|| -> std::io::Result<()> {
+            if let Some(dir) = w.snapshot.parent() {
+                std::fs::create_dir_all(dir)?;
+            }
+            let mut from = std::fs::File::open(&w.from)?;
+            let mut to = std::fs::File::create(&w.snapshot)?;
+            std::io::copy(&mut from, &mut to)?;
+            Ok(())
+        })();
+        match result {
+            Ok(()) => written.push(w.snapshot),
+            Err(e) => errln!(
+                "warning: {}: {e}; snapshot not recorded",
+                w.snapshot.display()
+            ),
+        }
+    }
+    written
+}
+
+/// Report the snapshots written, where [`print_summary`] reports its edits.
+pub fn print_snapshot_summary(written: &[PathBuf], json: bool) {
+    let mut out = String::from("\n");
+    if written.is_empty() {
+        out.push_str("No snapshots changed");
+    } else {
+        out.push_str(&format!(
+            "Recorded {} snapshot{}:",
+            written.len(),
+            plural(written.len())
+        ));
+    }
+    let cwd = std::env::current_dir().ok();
+    for path in written {
+        let shown = cwd
+            .as_deref()
+            .and_then(|cwd| path.strip_prefix(cwd).ok())
+            .unwrap_or(path)
+            .to_string_lossy();
+        out.push_str(&format!("\n  {}", crate::output::escape_label(&shown)));
+    }
+    if json {
+        errln!("{out}");
+    } else {
+        outln!("{out}");
+    }
 }
 
 #[cfg(test)]

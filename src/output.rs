@@ -705,8 +705,16 @@ fn violations_json(violations: &[crate::decorator::Violation]) -> Value {
                 "condition": v.condition.text,
                 "message": v.message,
             });
-            if let crate::decorator::Detail::Set { offenders } = &v.detail {
-                entry["offenders"] = offenders.iter().map(|o| Value::from(o.as_str())).collect();
+            match &v.detail {
+                crate::decorator::Detail::Set { offenders } => {
+                    entry["offenders"] =
+                        offenders.iter().map(|o| Value::from(o.as_str())).collect();
+                }
+                crate::decorator::Detail::Snapshot { snapshot, diff, .. } => {
+                    entry["snapshot"] = Value::from(snapshot.display().to_string());
+                    entry["diff"] = diff.as_deref().map_or(Value::Null, Value::from);
+                }
+                crate::decorator::Detail::Quantity { .. } => {}
             }
             entry
         })

@@ -231,6 +231,38 @@ beneath the snippet.
 
 `hosts in {…}` is not enforced yet, and is rejected as such.
 
+#### Snapshots of stdout
+
+`stdout = FILE` compares everything the test printed on stdout, byte for
+byte, against a snapshot file — the way to assert on what a CLI *prints*
+without pasting forty lines into a `[` comparison:
+
+```sh
+# attest(stdout = ./snapshots/help.out)
+testHelp() {
+	mycli --help
+}
+```
+
+The path is absolute, or starts with `./` to mean "next to the test file"
+(unlike `writes`, whose `./` is the invocation dir): the snapshot travels with
+the test, and running attest from another directory compares the same file.
+A mismatch fails the test like any other condition, with the line of the
+first difference in the label and a unified diff (snapshot `-`, output `+`)
+below the snippet; past 256KiB on either side only the line is given. A
+snapshot that doesn't exist yet fails too, so an unrecorded one can't pass in
+CI. Anything non-deterministic in the output is yours to strip inside the
+test (`mycli | sed "s|$PWD|<cwd>|"`).
+
+To record or refresh snapshots, run with `--update-snapshots`: a test whose
+output differs from its snapshot (or has none) passes, and once the whole run
+has finished each such snapshot is written from what the test printed,
+creating its directories. With `--repeat`, a snapshot is only written when
+every run printed the same thing; output that differs between runs is left
+unrecorded with a warning rather than enshrined. The files written are listed
+after the summary (`Recorded 1 snapshot:`), and an interrupted run writes
+none.
+
 A decorator that isn't directly above a test function (a blank line between
 the two, or a helper underneath it), a condition that doesn't parse, or a
 `#attest(` whose continuation lines lack their `#` (the shell would read them
@@ -690,6 +722,9 @@ there isn't always the same thing:
   instead of failing on them; `--add-decorators` — write a block above each
   test that has none (see [Generating and updating
   decorators](#generating-and-updating-decorators))
+- `--update-snapshots` — write the `#attest(stdout = …)` snapshots the run
+  didn't match instead of failing on them (see [Snapshots of
+  stdout](#snapshots-of-stdout))
 - `-d`, `--debug` — enable debug logging
 
 ### Stopping a run early
@@ -777,10 +812,14 @@ Each entry of `violations` is an object with `line` (the 1-based line of the
 condition in the file), `condition` (its text as written, `cpu < 10ms`) and
 `message` (what was measured instead, `cpu was 12.2ms`). A `syscalls` or
 `writes` violation also carries `offenders`, the full list of what the
-message names only the first few of. A test with any is
+message names only the first few of. A `stdout` violation carries `snapshot`
+(the absolute path of the snapshot file) and `diff` (the unified diff the
+terminal report shows, or `null` when there is none: the snapshot is missing,
+or one side is too big to diff). A test with any is
 `fail`: a decorator failure is a failure of the ordinary kind — except under
 `--update-decorators`, where it is `pass` and the entry says what was
-rewritten (unless one of its violations has no number to rewrite). The list of edits then goes to stderr, so stdout stays JSONL.
+rewritten (unless one of its violations has no number to rewrite), and for a
+`stdout` violation under `--update-snapshots`. The list of edits then goes to stderr, so stdout stays JSONL.
 
 The exit status is unchanged by `--json`: 1 if any test failed, 0 otherwise.
 
@@ -1019,8 +1058,9 @@ context directory:
 
 Only `xtrace.log` is ever printed — it's what you see under a `FAIL` and what
 `-vv` streams live. A test's stdout is invisible unless you keep the context with
-`--save-context` (or read it out of `--json`), which is worth knowing before you
-reach for `echo` to debug a failure:
+`--save-context` (or read it out of `--json`, or compare it against a
+[snapshot](#snapshots-of-stdout)), which is worth knowing before you reach for
+`echo` to debug a failure:
 
 ```sh
 testFails() {
