@@ -337,7 +337,7 @@ pub struct TestResult<'a> {
     /// than at the last of them (see [`crate::diagnostics::print_violations`]).
     /// Under `--update-decorators` the outcome stays [`Outcome::Pass`] and the
     /// list is what gets rewritten (see [`crate::decorate`]).
-    pub violations: Vec<crate::decorator::Violation>,
+    pub violations: Vec<crate::decorator::Violation<'a>>,
 }
 
 impl TestResult<'_> {
@@ -1799,8 +1799,8 @@ mod tests {
         assert_eq!(r.outcome, Outcome::Fail);
         assert_eq!(r.violations.len(), 1, "{:?}", r.violations);
         let v = &r.violations[0];
-        assert_eq!(v.line, 1);
-        assert_eq!(v.condition, "wall < 1us");
+        assert_eq!(v.condition.line, 1);
+        assert_eq!(v.condition.text, "wall < 1us");
         assert!(v.message.starts_with("wall was "), "{}", v.message);
         // The commands themselves all ran: the report must not blame one.
         assert!(r.commands_succeeded());

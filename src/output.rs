@@ -711,8 +711,8 @@ fn violations_json(violations: &[crate::decorator::Violation]) -> Value {
         .iter()
         .map(|v| {
             let mut entry = serde_json::json!({
-                "line": v.line,
-                "condition": v.condition,
+                "line": v.condition.line,
+                "condition": v.condition.text,
                 "message": v.message,
             });
             if let crate::decorator::Detail::Set { offenders } = &v.detail {
@@ -1101,23 +1101,21 @@ mod tests {
         let tmp = tempfile::TempDir::new().unwrap();
         let mut result = result_in(tmp.path(), "test_slow");
         result.outcome = Outcome::Fail;
+        let scanned = crate::decorator::scan(
+            "#!/bin/sh\n\n#attest(cpu < 10ms)\n#attest(syscalls not in {socket})\n",
+        )
+        .unwrap();
+        let (quantity, set) = (&scanned[0].conditions[0], &scanned[1].conditions[0]);
+        let crate::decorator::Kind::Quantity { bounds, .. } = &quantity.kind else {
+            unreachable!()
+        };
         result.violations = vec![crate::decorator::Violation {
-            line: 3,
-            span: 8..18,
-            condition: "cpu < 10ms".into(),
+            condition: quantity,
             message: "cpu was 12.2ms".into(),
             detail: crate::decorator::Detail::Quantity {
                 metric: crate::decorator::Metric::Cpu,
                 measured: 12_200,
-                bound: crate::decorator::Bound {
-                    value: 10_000,
-                    inclusive: false,
-                    literal: crate::decorator::Literal {
-                        line: 3,
-                        span: 14..18,
-                        text: "10ms".into(),
-                    },
-                },
+                bound: bounds.upper.as_ref().unwrap(),
                 upper: true,
             },
         }];
@@ -1133,9 +1131,7 @@ mod tests {
         // A set condition's message spells only the first few offenders;
         // the entry carries them all.
         result.violations = vec![crate::decorator::Violation {
-            line: 4,
-            span: 8..40,
-            condition: "syscalls not in {socket}".into(),
+            condition: set,
             message: "made socket".into(),
             detail: crate::decorator::Detail::Set {
                 offenders: vec!["socket".into()],

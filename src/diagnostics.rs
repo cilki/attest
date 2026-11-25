@@ -111,12 +111,13 @@ fn violations_report(result: &TestResult, colored: bool) -> String {
         // must not get to rewrite the report it is named in. The label is
         // not measured against the source, so escaping it moves no span.
         let message = crate::output::escape_label(&violation.message);
-        let line_idx = violation.line - 1;
+        let condition = violation.condition;
+        let line_idx = condition.line - 1;
         if line_idx >= lines.len() {
             let _ = writeln!(
                 out,
                 "error: {} (asserted `{}` at line {})",
-                message, violation.condition, violation.line
+                message, condition.text, condition.line
             );
             continue;
         }
@@ -126,7 +127,7 @@ fn violations_report(result: &TestResult, colored: bool) -> String {
             &lines,
             Highlight {
                 line: line_idx,
-                span: Some(violation.span.clone()),
+                span: Some(condition.span.clone()),
                 label: Some(message.as_ref()),
             },
             violation_window(&file.functions, line_idx, lines.len()),
@@ -1364,16 +1365,15 @@ mod tests {
         let erase = "/tmp/a\x1b[2K\u{9b}1Gb";
         let offenders: Vec<String> = (1..=4).map(|i| format!("{erase}{i}")).collect();
         let message = format!("wrote {} (+3 more)", offenders[0]);
-        let file = test_file(
-            "#!/bin/bash\n# attest(writes in {./ok})\ntest_x() {\n    :\n}\n",
-            vec![(2, 4)],
-        );
-        let violation = crate::decorator::Violation {
-            line: 2,
-            span: 9..26,
-            condition: "writes in {./ok}".into(),
-            message,
-            detail: crate::decorator::Detail::Set { offenders },
+        let source = "#!/bin/bash\n# attest(writes in {./ok})\ntest_x() {\n    :\n}\n";
+        let file = test_file(source, vec![(2, 4)]);
+        let condition = crate::decorator::scan(source).unwrap()[0].conditions[0].clone();
+        let violation = |condition| crate::decorator::Violation {
+            condition,
+            message: message.clone(),
+            detail: crate::decorator::Detail::Set {
+                offenders: offenders.clone(),
+            },
         };
         let result = TestResult {
             name: "test_x".into(),
@@ -1384,7 +1384,7 @@ mod tests {
             context: std::path::PathBuf::new(),
             resources: None,
             syscalls: None,
-            violations: vec![violation],
+            violations: vec![violation(&condition)],
         };
 
         let hostile = |c: char| c.is_control() && c != '\n';
@@ -1400,8 +1400,14 @@ mod tests {
 
         // The fallback for a condition the script has no line for is
         // escaped the same way.
-        let mut result = result;
-        result.violations[0].line = 99;
+        let nowhere = crate::decorator::Condition {
+            line: 99,
+            ..condition.clone()
+        };
+        let result = TestResult {
+            violations: vec![violation(&nowhere)],
+            ..result
+        };
         let report = violations_report(&result, false);
         assert!(!report.contains(hostile), "{report:?}");
     }

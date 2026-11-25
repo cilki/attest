@@ -444,21 +444,19 @@ pub struct Condition {
 }
 
 /// How a condition came out for one run.
-pub enum Verdict {
+pub enum Verdict<'a> {
     Ok,
-    Violated(Violation),
+    Violated(Violation<'a>),
     /// The run did not measure what the condition is about, so it was not
     /// checked.
     Unmeasured(Measure),
 }
 
 impl Condition {
-    pub fn check(&self, sample: &Sample) -> Verdict {
-        let violated = |message: String, detail: Detail| {
+    pub fn check<'a>(&'a self, sample: &Sample) -> Verdict<'a> {
+        let violated = |message: String, detail: Detail<'a>| {
             Verdict::Violated(Violation {
-                line: self.line,
-                span: self.span.clone(),
-                condition: self.text.clone(),
+                condition: self,
                 message,
                 detail,
             })
@@ -475,7 +473,7 @@ impl Condition {
                         Detail::Quantity {
                             metric: *metric,
                             measured: value,
-                            bound: bound.clone(),
+                            bound,
                             upper,
                         },
                     ),
@@ -537,31 +535,32 @@ impl Condition {
 }
 
 /// A condition that did not hold for a run of its test.
+///
+/// Borrows the condition rather than copying its line, span and text out of
+/// it: the parse it points into outlives every result of the run (a
+/// [`crate::runner::TestResult`] borrows the same file), so the copies only
+/// cost a clone per violation and could have come to disagree with it.
 #[derive(Clone, PartialEq, Eq, Debug)]
-pub struct Violation {
-    /// 1-based source line of the condition.
-    pub line: usize,
-    /// Byte range of the condition within that line.
-    pub span: Range<usize>,
-    /// The condition's text, as written.
-    pub condition: String,
+pub struct Violation<'a> {
+    /// The condition that did not hold, where it was written.
+    pub condition: &'a Condition,
     /// What was measured instead: `cpu was 12.2ms`, `made socket, connect`,
     /// `wrote /etc/motd`.
     pub message: String,
-    pub detail: Detail,
+    pub detail: Detail<'a>,
 }
 
 /// What a violation has to say beyond its message: the number a quantity
 /// condition was broken by, or the members that broke a set condition.
 #[derive(Clone, PartialEq, Eq, Debug)]
-pub enum Detail {
+pub enum Detail<'a> {
     Quantity {
         metric: Metric,
         /// The measurement, in the metric's base unit.
         measured: u64,
-        /// The end of the range the measurement fell outside of — what
-        /// `--update-decorators` rewrites.
-        bound: Bound,
+        /// The end of the condition's range the measurement fell outside
+        /// of — what `--update-decorators` rewrites.
+        bound: &'a Bound,
         /// Whether `bound` is the upper end of the range.
         upper: bool,
     },
@@ -1748,9 +1747,12 @@ testX() {
         let Verdict::Violated(v) = d.conditions[0].check(&sample) else {
             panic!("expected a violation");
         };
-        assert_eq!(v.line, 2);
-        assert_eq!(&"#  1ms < cpu < 2ms,"[v.span.clone()], "1ms < cpu < 2ms");
-        assert_eq!(v.condition, "1ms < cpu < 2ms");
+        assert_eq!(v.condition.line, 2);
+        assert_eq!(
+            &"#  1ms < cpu < 2ms,"[v.condition.span.clone()],
+            "1ms < cpu < 2ms"
+        );
+        assert_eq!(v.condition.text, "1ms < cpu < 2ms");
         assert_eq!(v.message, "cpu was 150us");
     }
 

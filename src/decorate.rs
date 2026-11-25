@@ -21,7 +21,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
-use crate::decorator::{Bound, Detail, Metric, Unit, Violation};
+use crate::decorator::{Bound, Condition, Detail, Literal, Metric, Unit, Violation};
 use crate::output::{errln, outln};
 use crate::parser::TestFile;
 use crate::runner::TestResult;
@@ -35,11 +35,9 @@ pub struct Edit {
 
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum EditKind {
-    /// Replace `old` at `span` of `line` (1-based) with `new`.
+    /// Replace the number `literal` was parsed as with `new`.
     Replace {
-        line: usize,
-        span: std::ops::Range<usize>,
-        old: String,
+        literal: Literal,
         new: String,
         /// The condition as it was and as it will be, for the summary.
         condition: (String, String),
@@ -130,9 +128,9 @@ pub fn plan_updates(results: &[TestResult]) -> Vec<Edit> {
     // condition of the same file collects every sample `--repeat` took of it.
     // The first violation of each literal stands for all of them: they are
     // the same condition of the same file, so they differ only in `measured`.
-    type Broken<'a> = (&'a Violation, Metric, &'a Bound, bool, Vec<u64>);
+    type Broken<'a> = (&'a Condition, Metric, &'a Bound, bool, Vec<u64>);
     let mut by_literal: BTreeMap<(PathBuf, usize, usize), Broken> = BTreeMap::new();
-    let mut unwritable: BTreeSet<(PathBuf, usize, String)> = BTreeSet::new();
+    let mut unwritable: BTreeSet<(PathBuf, usize, &str)> = BTreeSet::new();
     for result in results {
         for v in &result.violations {
             // A set condition has no number to loosen: which syscalls or
@@ -143,12 +141,12 @@ pub fn plan_updates(results: &[TestResult]) -> Vec<Edit> {
                 measured,
                 bound,
                 upper,
-            } = &v.detail
+            } = v.detail
             else {
                 unwritable.insert((
                     result.file.canonical_path.clone(),
-                    v.line,
-                    v.condition.clone(),
+                    v.condition.line,
+                    &v.condition.text,
                 ));
                 continue;
             };
@@ -159,9 +157,9 @@ pub fn plan_updates(results: &[TestResult]) -> Vec<Edit> {
             );
             by_literal
                 .entry(key)
-                .or_insert_with(|| (v, *metric, bound, *upper, Vec::new()))
+                .or_insert_with(|| (v.condition, metric, bound, upper, Vec::new()))
                 .4
-                .push(*measured);
+                .push(measured);
         }
     }
     for (path, line, condition) in unwritable {
@@ -169,36 +167,32 @@ pub fn plan_updates(results: &[TestResult]) -> Vec<Edit> {
             "warning: {}:{}: `{}` did not hold, and has no number to update",
             path.display(),
             line,
-            one_line(&condition)
+            one_line(condition)
         );
     }
 
     by_literal
         .into_iter()
-        .filter_map(|((path, line, _), (v, metric, bound, upper, samples))| {
+        .filter_map(|((path, line, _), (condition, metric, bound, upper, samples))| {
             let unit = metric.unit();
             let Some(new_value) = bound_for(unit, upper, bound.inclusive, &samples) else {
                 errln!(
                     "warning: {}:{}: no value satisfies `{}` for what was measured; not updated",
                     path.display(),
                     line,
-                    v.condition
+                    condition.text
                 );
                 return None;
             };
             let new = unit.literal(new_value);
-            let old = bound.literal.text.clone();
-            let before = one_line(&v.condition);
-            let after = before.replacen(&old, &new, 1);
-            let condition = (before, after);
+            let before = one_line(&condition.text);
+            let after = before.replacen(&bound.literal.text, &new, 1);
             Some(Edit {
                 path,
                 kind: EditKind::Replace {
-                    line,
-                    span: bound.literal.span.clone(),
-                    old,
+                    literal: bound.literal.clone(),
                     new,
-                    condition,
+                    condition: (before, after),
                 },
             })
         })
@@ -347,23 +341,24 @@ fn apply_to_file(path: &Path, kinds: &mut [EditKind]) -> anyhow::Result<Vec<Appl
     // only if the insert went first. Do replaces first instead, so neither
     // has to account for the other.
     kinds.sort_by_key(|k| match k {
-        EditKind::Replace { line, span, .. } => (*line, 1, span.start),
+        EditKind::Replace { literal, .. } => (literal.line, 1, literal.span.start),
         EditKind::Insert { line, .. } => (*line, 0, 0),
     });
 
     // Validate every replace before writing anything.
     for kind in kinds.iter() {
         if let EditKind::Replace {
-            line, span, old, ..
+            literal: Literal { line, span, text },
+            ..
         } = kind
         {
             let have = lines
                 .get(line - 1)
                 .and_then(|l| l.get(span.clone()))
                 .unwrap_or("");
-            if have != old {
+            if have != text {
                 anyhow::bail!(
-                    "line {line} no longer reads `{old}` where it was parsed (the file changed during the run?)"
+                    "line {line} no longer reads `{text}` where it was parsed (the file changed during the run?)"
                 );
             }
         }
@@ -373,16 +368,14 @@ fn apply_to_file(path: &Path, kinds: &mut [EditKind]) -> anyhow::Result<Vec<Appl
     for kind in kinds.iter().rev() {
         match kind {
             EditKind::Replace {
-                line,
-                span,
+                literal,
                 new,
                 condition,
-                ..
             } => {
-                lines[line - 1].replace_range(span.clone(), new);
+                lines[literal.line - 1].replace_range(literal.span.clone(), new);
                 applied.push(Applied {
                     path: path.to_path_buf(),
-                    line: *line,
+                    line: literal.line,
                     added: false,
                     what: format!("{}  ->  {}", condition.0, condition.1),
                 });
@@ -465,7 +458,6 @@ fn plural(n: usize) -> &'static str {
 mod tests {
     use super::*;
     use crate::cgroup::ResourceStats;
-    use crate::decorator::{Literal, Violation};
     use crate::runner::Outcome;
     use std::time::Duration;
 
@@ -565,47 +557,47 @@ mod tests {
         condition: &str,
         measured: u64,
     ) -> TestResult<'a> {
-        let lit = condition.rsplit(' ').next().unwrap();
-        let col = 9; // after `# attest(`
-        let lit_start = col + condition.len() - lit.len();
-        let upper = condition.contains('<');
-        let value = crate::decorator::scan(&format!("# attest({condition})"))
+        // Parsed at `line`, and leaked so the violation can borrow it for as
+        // long as the result does, as a real one borrows its file's parse.
+        let source = format!("{}# attest({condition})", "\n".repeat(line - 1));
+        let parsed = crate::decorator::scan(&source)
             .unwrap()
             .pop()
             .unwrap()
             .conditions
             .pop()
-            .map(|c| match c.kind {
-                crate::decorator::Kind::Quantity { bounds, .. } => {
-                    if upper { bounds.upper } else { bounds.lower }
-                        .unwrap()
-                        .value
-                }
-                _ => unreachable!(),
-            })
             .unwrap();
+        let condition: &'a Condition = Box::leak(Box::new(parsed));
+        let crate::decorator::Kind::Quantity { metric, bounds } = &condition.kind else {
+            unreachable!()
+        };
+        let upper = bounds.upper.is_some();
+        let bound = if upper { &bounds.upper } else { &bounds.lower };
         let mut r = result(file, test);
         r.violations.push(Violation {
-            line,
-            span: col..col + condition.len(),
-            condition: condition.to_string(),
+            condition,
             message: String::new(),
             detail: Detail::Quantity {
-                metric: Metric::Cpu,
+                metric: *metric,
                 measured,
-                bound: Bound {
-                    value,
-                    inclusive: condition.contains("<=") || condition.contains(">="),
-                    literal: Literal {
-                        line,
-                        span: lit_start..lit_start + lit.len(),
-                        text: lit.to_string(),
-                    },
-                },
+                bound: bound.as_ref().unwrap(),
                 upper,
             },
         });
         r
+    }
+
+    /// A [`EditKind::Replace`] of `old` at `span` of `line` with `new`.
+    fn replace(line: usize, span: std::ops::Range<usize>, old: &str, new: &str) -> EditKind {
+        EditKind::Replace {
+            literal: Literal {
+                line,
+                span,
+                text: old.into(),
+            },
+            new: new.into(),
+            condition: (format!("cpu < {old}"), format!("cpu < {new}")),
+        }
     }
 
     fn result<'a>(file: &'a TestFile, test: &'a str) -> TestResult<'a> {
@@ -636,17 +628,15 @@ mod tests {
         let edits = plan_updates(&results);
         assert_eq!(edits.len(), 1);
         let EditKind::Replace {
-            line,
-            span,
-            old,
+            literal,
             new,
             condition,
         } = &edits[0].kind
         else {
             panic!()
         };
-        assert_eq!((*line, span.clone()), (3, 15..19));
-        assert_eq!(old, "10ms");
+        assert_eq!((literal.line, literal.span.clone()), (3, 15..19));
+        assert_eq!(literal.text, "10ms");
         // max 14ms × 1.25 = 17.5ms → 18ms.
         assert_eq!(new, "18ms");
         assert_eq!(condition.1, "cpu < 18ms");
@@ -691,23 +681,11 @@ mod tests {
             // one's span valid.
             Edit {
                 path: path.clone(),
-                kind: EditKind::Replace {
-                    line: 3,
-                    span: 15..19,
-                    old: "10ms".into(),
-                    new: "16ms".into(),
-                    condition: ("cpu < 10ms".into(), "cpu < 16ms".into()),
-                },
+                kind: replace(3, 15..19, "10ms", "16ms"),
             },
             Edit {
                 path: path.clone(),
-                kind: EditKind::Replace {
-                    line: 3,
-                    span: 21..22,
-                    old: "2".into(),
-                    new: "1".into(),
-                    condition: ("2 <= pids".into(), "1 <= pids".into()),
-                },
+                kind: replace(3, 21..22, "2", "1"),
             },
         ];
         let applied = apply(edits);
@@ -733,13 +711,7 @@ mod tests {
         std::fs::write(&path, source).unwrap();
         let edits = vec![Edit {
             path: path.clone(),
-            kind: EditKind::Replace {
-                line: 1,
-                span: 15..19,
-                old: "10ms".into(),
-                new: "16ms".into(),
-                condition: ("cpu < 10ms".into(), "cpu < 16ms".into()),
-            },
+            kind: replace(1, 15..19, "10ms", "16ms"),
         }];
         assert!(apply(edits).is_empty());
         assert_eq!(std::fs::read_to_string(&path).unwrap(), source);
@@ -761,13 +733,7 @@ mod tests {
             },
             Edit {
                 path: path.clone(),
-                kind: EditKind::Replace {
-                    line: 5,
-                    span: 15..19,
-                    old: "10ms".into(),
-                    new: "16ms".into(),
-                    condition: ("cpu < 10ms".into(), "cpu < 16ms".into()),
-                },
+                kind: replace(5, 15..19, "10ms", "16ms"),
             },
             Edit {
                 path: path.clone(),
