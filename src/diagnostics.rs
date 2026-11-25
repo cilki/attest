@@ -256,8 +256,28 @@ pub(crate) fn parse_xtrace_failure(tmp_dir: &Path, file: &TestFile) -> Option<Fa
     // exactly the command a noisy failure needs attributing to.
     let mut last_match: Option<FailureInfo> = None;
     let mut first = true;
+    // Whether `last_match` is a `[[ … ]]` whose trace has not reached its
+    // ` ]]` yet. Bash echoes `[[` operands verbatim, a newline in one included,
+    // so `[[ "$(ls)" == a ]]` traces over as many lines as `ls` printed and
+    // only the first of them starts with `+`; the ones after it are the rest of
+    // the command, and without them there are no operands to show.
+    let mut unclosed = false;
     let mut line = Vec::new();
     while read_capped_line(&mut reader, &mut line).unwrap_or(false) {
+        if unclosed {
+            let text = String::from_utf8_lossy(&line);
+            if parse_trace_line(&text).is_none()
+                && let Some(failure) = last_match.as_mut()
+            {
+                failure.command.push('\n');
+                failure.command.push_str(&text);
+                // Bounded like any one line: a trace that never closes (cut by
+                // `MAX_LINE`) must not swallow the whole log behind it.
+                unclosed = !failure.command.ends_with(" ]]") && failure.command.len() < MAX_LINE;
+                continue;
+            }
+            unclosed = false;
+        }
         // Most of a noisy log is the test's own output, which can never be a
         // trace line: settle that on the first byte, before decoding it. The
         // one other line that places the failure is the shell's own error,
@@ -288,6 +308,7 @@ pub(crate) fn parse_xtrace_failure(tmp_dir: &Path, file: &TestFile) -> Option<Fa
             .and_then(|idx| file.running_function(idx));
         match function {
             Some(function) => {
+                unclosed = command.starts_with("[[ ") && !command.ends_with(" ]]");
                 last_match = Some(FailureInfo {
                     lineno,
                     command: command.to_string(),
@@ -983,6 +1004,40 @@ mod tests {
         assert_eq!(info.lineno, 5);
         assert_eq!(info.command, "'[' ABC = DEF ']'");
         assert_eq!(info.function, (0, 9));
+    }
+
+    #[test]
+    fn parse_xtrace_joins_a_double_bracket_traced_over_several_lines() {
+        // `[[ "$x" == a ]]` with x=$'a\nb\n' — bash prints the operand raw, so
+        // the trace runs on past the newlines in it.
+        let log = "+9: test_x\n+3: x=$'a\\nb\\n'\n+4: [[ a\nb\n == a ]]\n";
+        let info = failure_of(log, &one_function(5)).unwrap();
+        assert_eq!(info.lineno, 4);
+        assert_eq!(info.command, "[[ a\nb\n == a ]]");
+        let expr = parse_bracket_expr(&info.command).unwrap();
+        assert_eq!(expr.left, "a\nb\n");
+        assert_eq!(expr.op, "==");
+        assert_eq!(expr.right, "a");
+    }
+
+    #[test]
+    fn parse_xtrace_ends_a_multiline_double_bracket_at_its_close() {
+        // What follows the closing ` ]]` is no longer the command: here the
+        // shell's error for the next line, which places the failure.
+        let log = "+9: test_x\n+3: [[ a\nb == a\nb ]]\n/x.test: line 4: x: unbound variable\n";
+        let info = failure_of(log, &one_function(5)).unwrap();
+        assert_eq!(info.lineno, 4);
+        assert_eq!(info.command, "");
+    }
+
+    #[test]
+    fn parse_xtrace_ends_an_unclosed_double_bracket_at_the_next_trace_line() {
+        // A trace line is never part of the operand it follows: the next
+        // command, here one inside the function, takes over as usual.
+        let log = "+9: test_x\n+3: [[ a\n+4: false\n";
+        let info = failure_of(log, &one_function(5)).unwrap();
+        assert_eq!(info.lineno, 4);
+        assert_eq!(info.command, "false");
     }
 
     #[test]

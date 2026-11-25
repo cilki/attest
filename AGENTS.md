@@ -461,7 +461,12 @@
   `test` are one builtin under two names, and xtrace renders them the same way
   but for the `'['`/`']'` arguments, so `parse_bracket_expr` reads both through
   the same quoted-word split — a `test` spelling must not be the one that gets
-  no operands back. The report the
+  no operands back. `[[` is echoed with its operands unquoted, a newline in one
+  included, so its trace can span several lines of the log of which only the
+  first starts with `+`: `parse_xtrace_failure` appends the lines after an
+  unclosed `[[` trace to it until one ends in ` ]]` (or a trace line comes, or
+  `MAX_LINE` is reached), or `[[ "$(cmd)" == … ]]` on multi-line output would
+  show no operands. The report the
   whole of this adds up to is documented in the README, so keep both in step
   when changing it.
   The log is scanned a line at a time, keeping at most `MAX_LINE` bytes of any
