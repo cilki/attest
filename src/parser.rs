@@ -92,6 +92,12 @@ impl TestFile {
         &EMPTY
     }
 
+    /// The directory the file is in, which a `stdout` snapshot spelled `./x`
+    /// is relative to.
+    pub fn dir(&self) -> &Path {
+        self.canonical_path.parent().unwrap_or(Path::new("/"))
+    }
+
     /// Does `test` have an `#attest(...)` block above it?
     pub fn has_decorator(&self, test: &str) -> bool {
         self.decorators.iter().any(|(name, _)| name == test)

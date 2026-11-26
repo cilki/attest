@@ -1114,11 +1114,6 @@ fn build_result<'a>(
             None
         };
         let stdout_log = pending.context.join("stdout.log");
-        let test_dir = pending
-            .file
-            .canonical_path
-            .parent()
-            .unwrap_or(Path::new("/"));
         let sample = decorator::Sample {
             wall: duration,
             resources: resources.as_ref(),
@@ -1126,57 +1121,60 @@ fn build_result<'a>(
             writes: writes.as_deref(),
             project: &env.invocation_dir,
             stdout: &stdout_log,
-            test_dir,
+            test_dir: pending.file.dir(),
         };
-        for condition in conditions {
-            match condition.check(&sample) {
-                decorator::Verdict::Ok => {}
-                decorator::Verdict::Violated(v) => violations.push(v),
-                decorator::Verdict::Unmeasured(measure) => warn_unmeasured(measure),
-            }
-        }
-        // `--update-snapshots` writes the output after the run, and the
-        // context it is in is gone by then: keep a copy. A snapshot whose
-        // copy could not be kept cannot be recorded, so it is not excused.
-        let mut staged = vec![false; violations.len()];
-        if let Some(staging) = &config.update_snapshots {
-            for (v, staged) in violations.iter_mut().zip(&mut staged) {
-                if let decorator::Detail::Snapshot { actual, .. } = &mut v.detail {
-                    let name = format!(
-                        "{}-{}-{}",
-                        pending
-                            .context
-                            .file_name()
-                            .unwrap_or_default()
-                            .to_string_lossy(),
-                        v.condition.line,
-                        v.condition.span.start
-                    );
-                    match stage_output(actual, &staging.join(name)) {
-                        Ok(copy) => {
-                            *actual = copy;
-                            *staged = true;
-                        }
-                        Err(e) => errln!(
-                            "warning: {}: could not keep the output to record it: {e}",
-                            pending.name
-                        ),
-                    }
-                }
-            }
-        }
         // A run that exists to find the right bounds is not failed by the
         // wrong ones; the violations are what it came for. Only by the ones
         // it can rewrite, though: a `syscalls`/`writes` condition, or a bound
         // nothing satisfies, is left as written, so excusing it would let the
-        // run pass on a condition that is still broken. The same goes for a
-        // snapshot under `--update-snapshots`.
-        let excused = |(v, staged): (&decorator::Violation, &bool)| match v.detail {
-            decorator::Detail::Snapshot { .. } => *staged,
+        // run pass on a condition that is still broken.
+        //
+        // The same goes for a snapshot under `--update-snapshots`, which
+        // writes the output after the run, when the context it is in is gone:
+        // it is excused once a copy is kept, and a snapshot whose copy could
+        // not be kept cannot be recorded, so it is not.
+        let excuse = |v: &mut decorator::Violation| match &mut v.detail {
+            decorator::Detail::Snapshot { actual, .. } => {
+                let Some(staging) = &config.update_snapshots else {
+                    return false;
+                };
+                let copy = staging.join(format!(
+                    "{}-{}-{}",
+                    pending
+                        .context
+                        .file_name()
+                        .unwrap_or_default()
+                        .to_string_lossy(),
+                    v.condition.line,
+                    v.condition.span.start
+                ));
+                match stage_output(actual, &copy) {
+                    Ok(()) => {
+                        *actual = copy;
+                        true
+                    }
+                    Err(e) => {
+                        errln!(
+                            "warning: {}: could not keep the output to record it: {e}",
+                            pending.name
+                        );
+                        false
+                    }
+                }
+            }
             _ => config.update_decorators && crate::decorate::updatable(v),
         };
-        if !violations.iter().zip(&staged).all(excused) {
-            outcome = Outcome::Fail;
+        for condition in conditions {
+            match condition.check(&sample) {
+                decorator::Verdict::Ok => {}
+                decorator::Verdict::Violated(mut v) => {
+                    if !excuse(&mut v) {
+                        outcome = Outcome::Fail;
+                    }
+                    violations.push(v);
+                }
+                decorator::Verdict::Unmeasured(measure) => warn_unmeasured(measure),
+            }
         }
     }
 
@@ -1196,12 +1194,12 @@ fn build_result<'a>(
 }
 
 /// Copy a test's stdout log to `to`, without following a symlink the test
-/// left at its name, and return where the copy is.
-fn stage_output(log: &Path, to: &Path) -> std::io::Result<PathBuf> {
+/// left at its name.
+fn stage_output(log: &Path, to: &Path) -> std::io::Result<()> {
     let mut from = overlay::open_nofollow(log)?;
     let mut copy = std::fs::File::create_new(to)?;
     std::io::copy(&mut from, &mut copy)?;
-    Ok(to.to_path_buf())
+    Ok(())
 }
 
 /// Say once per run, per metric, that conditions on it are going unchecked.

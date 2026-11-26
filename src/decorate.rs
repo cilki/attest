@@ -424,31 +424,20 @@ pub fn print_summary(applied: &[Edit], json: bool) {
             plural(files)
         ),
     };
-    // Paths are the canonical ones the results carry; under the current
-    // directory they read better the way the run itself names the file.
     let cwd = std::env::current_dir().ok();
-    let mut out = String::new();
-    out.push('\n');
-    out.push_str(&headline);
-    out.push('\n');
+    let mut out = format!("\n{headline}");
     for a in applied {
-        let shown = cwd
-            .as_deref()
-            .and_then(|cwd| a.path.strip_prefix(cwd).ok())
-            .unwrap_or(&a.path)
-            .to_string_lossy();
-        let path = crate::output::escape_label(&shown);
         let what = match &a.kind {
             EditKind::Replace { summary, .. } => summary.clone(),
             EditKind::Insert { text, .. } => format!("+ {}", text.trim_start()),
         };
-        out.push_str(&format!("  {path}:{}  {what}\n", a.kind.line()));
+        out.push_str(&format!(
+            "\n  {}:{}  {what}",
+            shown(&a.path, cwd.as_deref()),
+            a.kind.line()
+        ));
     }
-    if json {
-        errln!("{}", out.trim_end());
-    } else {
-        outln!("{}", out.trim_end());
-    }
+    emit_summary(&out, json);
 }
 
 fn plural(n: usize) -> &'static str {
@@ -473,51 +462,40 @@ pub struct SnapshotWrite {
 /// enshrined, and the snapshot is left as it is with a warning. So is one
 /// whose output a run could not keep (it is not under `staging`).
 pub fn plan_snapshots(results: &[TestResult], staging: &Path) -> Vec<SnapshotWrite> {
-    #[derive(Default)]
-    struct Runs {
-        matched: bool,
-        lost: bool,
-        outputs: Vec<PathBuf>,
-    }
-    let mut by_snapshot: BTreeMap<PathBuf, Runs> = BTreeMap::new();
+    // Each snapshot's kept outputs, and whether a run matched it or could not
+    // keep its output: either way, the outputs are not to be written.
+    let mut by_snapshot: BTreeMap<PathBuf, (Vec<&PathBuf>, bool)> = BTreeMap::new();
     for result in results {
         if !result.commands_succeeded() {
             continue;
         }
-        let test_dir = result
-            .file
-            .canonical_path
-            .parent()
-            .unwrap_or(Path::new("/"));
         for condition in result.file.conditions_of(result.test) {
             let Kind::Stdout(item) = &condition.kind else {
                 continue;
             };
-            let runs = by_snapshot
-                .entry(snapshot_path(item, test_dir))
+            let (outputs, spoiled) = by_snapshot
+                .entry(snapshot_path(item, result.file.dir()))
                 .or_default();
             let broken = result
                 .violations
                 .iter()
                 .find(|v| std::ptr::eq(v.condition, condition));
             match broken.map(|v| &v.detail) {
-                None => runs.matched = true,
                 Some(Detail::Snapshot { actual, .. }) if actual.starts_with(staging) => {
-                    runs.outputs.push(actual.clone())
+                    outputs.push(actual)
                 }
-                Some(_) => runs.lost = true,
+                _ => *spoiled = true,
             }
         }
     }
 
     let mut writes = Vec::new();
-    for (snapshot, runs) in by_snapshot {
-        let Some(first) = runs.outputs.first() else {
+    for (snapshot, (outputs, spoiled)) in by_snapshot {
+        let Some(first) = outputs.first() else {
             continue;
         };
-        let agree = !runs.matched
-            && !runs.lost
-            && runs.outputs[1..]
+        let agree = !spoiled
+            && outputs[1..]
                 .iter()
                 .all(|other| same_contents(first, other).unwrap_or(false));
         if !agree {
@@ -529,7 +507,7 @@ pub fn plan_snapshots(results: &[TestResult], staging: &Path) -> Vec<SnapshotWri
         }
         writes.push(SnapshotWrite {
             snapshot,
-            from: first.clone(),
+            from: first.to_path_buf(),
         });
     }
     writes
@@ -579,13 +557,24 @@ pub fn print_snapshot_summary(written: &[PathBuf], json: bool) {
     }
     let cwd = std::env::current_dir().ok();
     for path in written {
-        let shown = cwd
-            .as_deref()
-            .and_then(|cwd| path.strip_prefix(cwd).ok())
-            .unwrap_or(path)
-            .to_string_lossy();
-        out.push_str(&format!("\n  {}", crate::output::escape_label(&shown)));
+        out.push_str(&format!("\n  {}", shown(path, cwd.as_deref())));
     }
+    emit_summary(&out, json);
+}
+
+/// A path the results carry, as a summary names it. Paths are the canonical
+/// ones; under the current directory they read better the way the run itself
+/// names the file.
+fn shown(path: &Path, cwd: Option<&Path>) -> String {
+    let path = cwd
+        .and_then(|cwd| path.strip_prefix(cwd).ok())
+        .unwrap_or(path);
+    crate::output::escape_label(&path.to_string_lossy()).into_owned()
+}
+
+/// A summary goes on stdout, where the run's own summary went, or on stderr
+/// under `--json` so the JSONL stays parseable.
+fn emit_summary(out: &str, json: bool) {
     if json {
         errln!("{out}");
     } else {

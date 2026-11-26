@@ -494,42 +494,34 @@ pub fn first_difference(
 
 /// A unified diff from `expected` to `actual`, capped at [`DIFF_LINES`]
 /// lines, or `None` if either is bigger than [`DIFF_INPUT_LIMIT`] (or cannot
-/// be read).
-fn snapshot_diff(expected: &Path, actual: &Path, label: &str) -> Option<String> {
-    let read = |path: &Path, nofollow: bool| -> Option<Vec<u8>> {
-        use std::io::Read;
-        let file = if nofollow {
-            crate::overlay::open_nofollow(path).ok()?
-        } else {
-            std::fs::File::open(path).ok()?
-        };
+/// be read). Both are read from the start, so they may be the files the
+/// comparison has just read through.
+fn snapshot_diff(expected: std::fs::File, actual: std::fs::File, label: &str) -> Option<String> {
+    let read = |mut file: std::fs::File| -> Option<String> {
+        use std::io::{Read, Seek};
+        file.rewind().ok()?;
         let mut bytes = Vec::new();
         file.take(DIFF_INPUT_LIMIT + 1)
             .read_to_end(&mut bytes)
             .ok()?;
-        (bytes.len() as u64 <= DIFF_INPUT_LIMIT).then_some(bytes)
+        (bytes.len() as u64 <= DIFF_INPUT_LIMIT)
+            .then(|| String::from_utf8_lossy(&bytes).into_owned())
     };
-    let expected = read(expected, false)?;
-    let actual = read(actual, true)?;
-    let (expected, actual) = (
-        String::from_utf8_lossy(&expected),
-        String::from_utf8_lossy(&actual),
-    );
-    let diff = similar::TextDiff::from_lines(expected.as_ref(), actual.as_ref());
-    let text = diff
+    let (expected, actual) = (read(expected)?, read(actual)?);
+    let text = similar::TextDiff::from_lines(&expected, &actual)
         .unified_diff()
         .context_radius(3)
         .header(label, "stdout")
         .to_string();
-    let lines: Vec<&str> = text.lines().collect();
+    let mut lines = text.lines();
     let mut out = lines
-        .iter()
+        .by_ref()
         .take(DIFF_LINES)
-        .copied()
         .collect::<Vec<_>>()
         .join("\n");
-    if lines.len() > DIFF_LINES {
-        out.push_str(&format!("\n... ({} more lines)", lines.len() - DIFF_LINES));
+    let more = lines.count();
+    if more > 0 {
+        out.push_str(&format!("\n... ({more} more lines)"));
     }
     Some(out)
 }
@@ -644,7 +636,7 @@ impl Condition {
                 };
                 // The log sits in the context dir, which the test had live:
                 // whatever stands at its name is not followed anywhere.
-                let log = match crate::overlay::open_nofollow(sample.stdout) {
+                let mut log = match crate::overlay::open_nofollow(sample.stdout) {
                     Ok(log) => log,
                     Err(e) => {
                         return violated(
@@ -653,7 +645,7 @@ impl Condition {
                         );
                     }
                 };
-                let expected = match std::fs::File::open(&snapshot) {
+                let mut expected = match std::fs::File::open(&snapshot) {
                     Ok(f) => f,
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                         return violated(
@@ -665,11 +657,11 @@ impl Condition {
                         return violated(format!("could not read {item}: {e}"), detail(None));
                     }
                 };
-                match first_difference(expected, log) {
+                match first_difference(&mut expected, &mut log) {
                     Ok(None) => Verdict::Ok,
                     Ok(Some(line)) => violated(
                         format!("stdout differs from {item} at line {line}"),
-                        detail(snapshot_diff(&snapshot, sample.stdout, item)),
+                        detail(snapshot_diff(expected, log, item)),
                     ),
                     Err(e) => violated(format!("could not compare with {item}: {e}"), detail(None)),
                 }
