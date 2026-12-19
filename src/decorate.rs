@@ -23,7 +23,7 @@ use std::path::{Path, PathBuf};
 
 use crate::decorator::{
     Bound, Condition, Detail, Kind, Literal, Metric, Unit, Violation, first_difference,
-    snapshot_path,
+    resolve_path,
 };
 use crate::output::{errln, outln};
 use crate::parser::TestFile;
@@ -474,7 +474,7 @@ pub fn plan_snapshots(results: &[TestResult], staging: &Path) -> Vec<SnapshotWri
                 continue;
             };
             let (outputs, spoiled) = by_snapshot
-                .entry(snapshot_path(item, result.file.dir()))
+                .entry(resolve_path(item, result.file.dir()))
                 .or_default();
             let broken = result
                 .violations

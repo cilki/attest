@@ -433,26 +433,37 @@ fn list_some(items: &[String]) -> String {
     text
 }
 
-/// The absolute path a `writes` item stands for: `./x` is `x` under the
-/// invocation dir, anything else is already absolute (the parse admits no
-/// other spelling).
-fn write_root(item: &str, project: &Path) -> PathBuf {
+/// The absolute path a condition's path spelled `item` stands for — a
+/// `writes` item, or a `stdout` snapshot: `./x` (or `.`) is under `base`,
+/// anything else is already absolute (the parse admits no other spelling,
+/// see [`check_path`]).
+pub fn resolve_path(item: &str, base: &Path) -> PathBuf {
     let item = item.trim_end_matches('/');
     match item.strip_prefix("./") {
-        Some(rel) => project.join(rel),
-        None if item == "." => project.to_path_buf(),
+        Some(rel) => base.join(rel),
+        None if item == "." => base.to_path_buf(),
         None => PathBuf::from(if item.is_empty() { "/" } else { item }),
     }
 }
 
-/// The file a `stdout` snapshot spelled `item` names: `./x` is `x` under the
-/// test file's directory, anything else is already absolute (the parse admits
-/// no other spelling).
-pub fn snapshot_path(item: &str, test_dir: &Path) -> PathBuf {
-    match item.strip_prefix("./") {
-        Some(rel) => test_dir.join(rel),
-        None => PathBuf::from(item),
+/// Refuse a path a condition names unless it is `/absolute` or explicitly
+/// relative (`.`, `./x`) to `base`, which the error names, and stays out of
+/// `..`. A bare `build` would read as one or the other depending on who is
+/// asked, and `../x` would name something outside the tree the test file is
+/// in.
+fn check_path(item: &str, base: &str) -> Result<(), String> {
+    if !(item.starts_with('/') || item == "." || item.starts_with("./")) {
+        return Err(format!(
+            "`{item}` must be an absolute path or start with `./` (relative to {base})"
+        ));
     }
+    if Path::new(item)
+        .components()
+        .any(|c| c == std::path::Component::ParentDir)
+    {
+        return Err(format!("`{item}` must not contain `..`"));
+    }
+    Ok(())
 }
 
 /// Snapshots and outputs no bigger than this get a diff in the report; past
@@ -611,7 +622,7 @@ impl Condition {
                 };
                 let roots: Vec<PathBuf> = items
                     .iter()
-                    .map(|item| write_root(item, sample.project))
+                    .map(|item| resolve_path(item, sample.project))
                     .collect();
                 let offenders: Vec<String> = writes
                     .iter()
@@ -628,7 +639,7 @@ impl Condition {
                 )
             }
             Kind::Stdout(item) => {
-                let snapshot = snapshot_path(item, sample.test_dir);
+                let snapshot = resolve_path(item, sample.test_dir);
                 let detail = |diff| Detail::Snapshot {
                     snapshot: snapshot.clone(),
                     actual: sample.stdout.to_path_buf(),
@@ -1021,22 +1032,8 @@ fn parse_condition(text: &str) -> Result<Kind, String> {
         let rest =
             strip_word(rest, "in").ok_or_else(|| "expected `in` after `writes`".to_string())?;
         let items = parse_set(rest)?;
-        // A path is either absolute or explicitly relative to the project:
-        // a bare `build` would read as one or the other depending on who is
-        // asked, and `../x` would name something outside the tree the test
-        // file is in.
         for item in &items {
-            if !(item.starts_with('/') || item == "." || item.starts_with("./")) {
-                return Err(format!(
-                    "`{item}` must be an absolute path or start with `./` (relative to the invocation dir)"
-                ));
-            }
-            if Path::new(item)
-                .components()
-                .any(|c| c == std::path::Component::ParentDir)
-            {
-                return Err(format!("`{item}` must not contain `..`"));
-            }
+            check_path(item, "the invocation dir")?;
         }
         return Ok(Kind::Writes(items));
     }
@@ -1050,19 +1047,9 @@ fn parse_condition(text: &str) -> Result<Kind, String> {
         }
         // Explicitly relative, like a `writes` item — but to the test file's
         // directory, since that is where the snapshot lives beside it.
-        if !(path.starts_with('/') || path.starts_with("./")) {
-            return Err(format!(
-                "`{path}` must be an absolute path or start with `./` (relative to the test file)"
-            ));
-        }
-        if path.ends_with('/') {
+        check_path(path, "the test file")?;
+        if path == "." || path.ends_with('/') {
             return Err(format!("`{path}` names a directory, not a snapshot file"));
-        }
-        if Path::new(path)
-            .components()
-            .any(|c| c == std::path::Component::ParentDir)
-        {
-            return Err(format!("`{path}` must not contain `..`"));
         }
         return Ok(Kind::Stdout(path.to_string()));
     }
@@ -1924,11 +1911,11 @@ testX() {
         }
         // `./` is the test file's directory, not the invocation dir.
         assert_eq!(
-            snapshot_path("./s/help.out", Path::new("/proj/tests")),
+            resolve_path("./s/help.out", Path::new("/proj/tests")),
             Path::new("/proj/tests/s/help.out")
         );
         assert_eq!(
-            snapshot_path("/abs/x", Path::new("/proj/tests")),
+            resolve_path("/abs/x", Path::new("/proj/tests")),
             Path::new("/abs/x")
         );
     }

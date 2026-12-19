@@ -182,7 +182,7 @@
   lines has its two literals on two lines, which is why the position is per
   bound. That literal is the whole of what `--update-decorators` rewrites.
   `stdout = PATH` (`Kind::Stdout`, the path `/absolute` or `./relative` to
-  the *test file's* directory — `snapshot_path` — not the invocation dir like
+  the *test file's* directory — `resolve_path` — not the invocation dir like
   `writes`, since the snapshot travels with the test; no `..`, no trailing
   `/`) compares `Sample::stdout`, the context's `stdout.log` opened through
   `open_nofollow`, with the snapshot a buffer at a time (`first_difference`,
