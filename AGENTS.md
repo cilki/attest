@@ -229,7 +229,12 @@
   file each of its `stdout` conditions names, and writes one only when every
   run agrees — a run that matched it beside one that did not, two outputs
   that differ, or an output the runner could not keep is a warning and no
-  write, since a flaky output must not be enshrined. The output it writes from
+  write, since a flaky output must not be enshrined. Such a refusal is
+  counted in `SnapshotPlan::refused`, and `main` exits 1 for it (and for a
+  write that failed): the run excused the violation on the promise of a
+  write, so the condition still broken in the file must not exit 0 — the
+  rule `--update-decorators` keeps with `updatable`, applied after the run
+  because only then do the runs' outputs exist to compare. The output it writes from
   is the copy the runner kept in `RunConfig::update_snapshots` (the run's
   contexts are gone by then); `write_snapshots` creates the directories and
   copies it in, and `print_snapshot_summary` lists what was recorded.

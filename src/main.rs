@@ -745,9 +745,15 @@ fn main() -> anyhow::Result<()> {
                 decorate::print_summary(&applied, cli.json);
             }
             if let Some(staging) = &staging {
-                let writes = decorate::plan_snapshots(&results, staging.path());
-                let written = decorate::write_snapshots(writes);
+                let plan = decorate::plan_snapshots(&results, staging.path());
+                let wanted = plan.writes.len();
+                let written = decorate::write_snapshots(plan.writes);
                 decorate::print_snapshot_summary(&written, cli.json);
+                // The run excused every broken `stdout` condition on the
+                // promise of a write; one that was refused (flaky output) or
+                // failed still does not hold in the file, and a zero exit
+                // status would say it does.
+                any_failed |= plan.refused > 0 || written.len() < wanted;
             }
         }
     }

@@ -452,6 +452,16 @@ pub struct SnapshotWrite {
     pub from: PathBuf,
 }
 
+/// What [`plan_snapshots`] decided: the snapshots to write, and how many
+/// broken ones it refused to. A refused snapshot is a `stdout` condition the
+/// run excused that still does not hold in the file, so the run must not exit
+/// as though it did.
+#[derive(Debug, Default)]
+pub struct SnapshotPlan {
+    pub writes: Vec<SnapshotWrite>,
+    pub refused: usize,
+}
+
 /// The snapshots `--update-snapshots` writes: each one a `stdout` condition
 /// was broken on, from what the test printed.
 ///
@@ -459,9 +469,10 @@ pub struct SnapshotWrite {
 /// `--repeat` — or two tests naming the same file — has to agree on what goes
 /// in it: a run that matched the snapshot beside one that did not, or two
 /// runs that printed different things, are a flaky output that is not to be
-/// enshrined, and the snapshot is left as it is with a warning. So is one
-/// whose output a run could not keep (it is not under `staging`).
-pub fn plan_snapshots(results: &[TestResult], staging: &Path) -> Vec<SnapshotWrite> {
+/// enshrined, and the snapshot is left as it is with a warning and counted in
+/// `refused`. So is one whose output a run could not keep (it is not under
+/// `staging`).
+pub fn plan_snapshots(results: &[TestResult], staging: &Path) -> SnapshotPlan {
     // Each snapshot's kept outputs, and whether a run matched it or could not
     // keep its output: either way, the outputs are not to be written.
     let mut by_snapshot: BTreeMap<PathBuf, (Vec<&PathBuf>, bool)> = BTreeMap::new();
@@ -489,7 +500,7 @@ pub fn plan_snapshots(results: &[TestResult], staging: &Path) -> Vec<SnapshotWri
         }
     }
 
-    let mut writes = Vec::new();
+    let mut plan = SnapshotPlan::default();
     for (snapshot, (outputs, spoiled)) in by_snapshot {
         let Some(first) = outputs.first() else {
             continue;
@@ -503,14 +514,15 @@ pub fn plan_snapshots(results: &[TestResult], staging: &Path) -> Vec<SnapshotWri
                 "warning: {}: the runs printed different output; snapshot not recorded",
                 snapshot.display()
             );
+            plan.refused += 1;
             continue;
         }
-        writes.push(SnapshotWrite {
+        plan.writes.push(SnapshotWrite {
             snapshot,
             from: first.to_path_buf(),
         });
     }
-    writes
+    plan
 }
 
 fn same_contents(a: &Path, b: &Path) -> std::io::Result<bool> {

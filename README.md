@@ -269,7 +269,10 @@ output differs from its snapshot (or has none) passes, and once the whole run
 has finished each such snapshot is written from what the test printed,
 creating its directories. With `--repeat`, a snapshot is only written when
 every run printed the same thing; output that differs between runs is left
-unrecorded with a warning rather than enshrined. The files written are listed
+unrecorded with a warning rather than enshrined, and the run exits 1 — its
+tests passed on the promise of a snapshot that never got written, so the
+condition still doesn't hold in the file (the same goes for a snapshot that
+could not be written). The files written are listed
 after the summary (`Recorded 1 snapshot:`), and an interrupted run writes
 none.
 

@@ -2037,18 +2037,22 @@ mod tests {
         assert!(r.violations[0].message.starts_with("no snapshot at"));
         assert!(!tmp.path().join("snap").exists());
 
-        let writes =
+        let plan =
             crate::decorate::plan_snapshots(std::slice::from_ref(&r.result), staging.path());
-        let written = crate::decorate::write_snapshots(writes);
+        assert_eq!(plan.refused, 0);
+        let written = crate::decorate::write_snapshots(plan.writes);
         let snapshot = tmp.path().canonicalize().unwrap().join("snap/new.out");
         assert_eq!(written, vec![snapshot.clone()]);
         assert_eq!(fs::read_to_string(&snapshot).unwrap(), "recorded\n");
 
-        // Two runs that disagree are not enshrined.
+        // Two runs that disagree are not enshrined, and the refusal is
+        // counted, since it is what fails the run in their place.
         let a = run_script(tmp.path(), script, "test_flaky", &config).unwrap();
         let b = run_script(tmp.path(), script, "test_flaky", &config).unwrap();
         let both = [a.result, b.result];
-        assert!(crate::decorate::plan_snapshots(&both, staging.path()).is_empty());
+        let plan = crate::decorate::plan_snapshots(&both, staging.path());
+        assert!(plan.writes.is_empty());
+        assert_eq!(plan.refused, 1);
 
         // Without the flag, nothing is kept and the test fails.
         let r = run_script(tmp.path(), script, "test_flaky", &RunConfig::default()).unwrap();
