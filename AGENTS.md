@@ -280,7 +280,19 @@
   before the exec; the spawn then waits for the exec with that listener in
   hand (`Spawn::start`), since the exec may itself be the first
   syscall notified. Supports `--timeout`,
-  `--bail`, `--override`, `--bin-dir`, and `--strace`. With `--save-context`,
+  `--bail`, `--override`, `--bin-dir`, and `--strace`. Each `PendingTest`
+  carries a `deadline` (`deadline_of`): the tighter of `--timeout` and the
+  smallest `Condition::wall_limit` of its `wall` upper bounds (the bound
+  wins a tie; none under `--update-decorators`, whose run exists to measure
+  the real duration), as a `Deadline::Timeout` or `Deadline::WallBound`.
+  `enforce_deadline` kills the tree past it and records which fired in
+  `killed`, and the poll loop's wait is capped at the nearest one
+  (`until_deadline`) so the kill lands on the bound rather than up to a
+  tick past it. A `WallBound` kill is `Outcome::Fail` with one violation,
+  `Condition::killed_at_bound` — no other condition is checked — and
+  `TestResult::killed_at_bound`, which makes `commands_succeeded` false so
+  the report replays the trace and prints the violation snippet followed by
+  the failure snippet (`test killed at its wall bound`). With `--save-context`,
   copies each test's filesystem delta plus logs to the output dir. Display
   names (and thus context dirs) are unique per test: a test name defined in
   more than one file is qualified as `file.test:test_name`.
@@ -637,7 +649,8 @@ left alone with a warning).
 
 - `--parallel N` — max concurrent tests (default: CPU cores)
 - `--timeout SECS` — wall-clock timeout per test; timed-out tests show `TIME`
-  and count as failures
+  and count as failures. A shorter `#attest(wall < …)` bound kills the test
+  at the bound instead, as a `FAIL` violating that condition
 - `--bail` — end the run at the first failure. `bail_flag` stops new tests
   being spawned and makes the poll loop drop each in-flight test instead of
   turning it into a result, so the summary totals only the tests that finished.

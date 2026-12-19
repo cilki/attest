@@ -335,9 +335,15 @@ pub struct TestResult<'a> {
     /// is the whole reason the outcome is [`Outcome::Fail`] — the commands
     /// all ran, and the report says so by pointing at the condition rather
     /// than at the last of them (see [`crate::diagnostics::print_violations`]).
+    /// The exception is a test killed at its wall bound
+    /// ([`TestResult::killed_at_bound`]), whose list is that one condition.
     /// Under `--update-decorators` the outcome stays [`Outcome::Pass`] and the
     /// list is what gets rewritten (see [`crate::decorate`]).
     pub violations: Vec<crate::decorator::Violation<'a>>,
+    /// The test was killed once it ran past a `wall` condition's upper bound
+    /// (see [`Deadline::WallBound`]). Its one violation is that condition,
+    /// but unlike any other violation its commands never got to finish.
+    pub killed_at_bound: bool,
 }
 
 impl TestResult<'_> {
@@ -346,7 +352,45 @@ impl TestResult<'_> {
     /// command — both of which would mislead for a test that failed only
     /// a condition on its run.
     pub fn commands_succeeded(&self) -> bool {
-        self.outcome == Outcome::Pass || !self.violations.is_empty()
+        !self.killed_at_bound && (self.outcome == Outcome::Pass || !self.violations.is_empty())
+    }
+}
+
+/// What a running test is killed at once its clock passes it.
+#[derive(Clone, Copy, Debug)]
+enum Deadline<'a> {
+    /// `--timeout`: the run's limit for every test, reported as `TIME`.
+    Timeout,
+    /// The upper bound of one of the test's own `#attest(wall < …)`
+    /// conditions: past it the condition cannot hold, so waiting for the end
+    /// of the test only delays a failure already decided. Reported as a
+    /// violation of that condition.
+    WallBound(&'a crate::decorator::Condition),
+}
+
+/// The earliest of `test`'s deadlines: the tightest upper bound its `wall`
+/// conditions put on it and `--timeout`, with the bound winning a tie since
+/// it says more about why. `None` when it has neither.
+///
+/// Under `--update-decorators` the bounds set no deadline: that run is there
+/// to measure how long the test really takes, and to rewrite the bound from
+/// it — killing at the bound would only ever measure the bound.
+fn deadline_of<'a>(
+    file: &'a crate::parser::TestFile,
+    test: &'a str,
+    config: &RunConfig,
+) -> Option<(Duration, Deadline<'a>)> {
+    let bound = if config.update_decorators {
+        None
+    } else {
+        file.conditions_of(test)
+            .filter_map(|c| Some((c.wall_limit()?, Deadline::WallBound(c))))
+            .min_by_key(|&(limit, _)| limit)
+    };
+    let timeout = config.timeout.map(|t| (t, Deadline::Timeout));
+    match (bound, timeout) {
+        (Some(b), Some(t)) => Some(if b.0 <= t.0 { b } else { t }),
+        (b, t) => b.or(t),
     }
 }
 
@@ -354,8 +398,10 @@ impl TestResult<'_> {
 /// waited on. Dropping this kills the child (if still running) and reaps it.
 struct PendingTest<'a> {
     child: Child,
-    /// Set to `true` when the child was killed due to exceeding `--timeout`.
-    timed_out: bool,
+    /// How long the test may run, and what says so ([`deadline_of`]).
+    deadline: Option<(Duration, Deadline<'a>)>,
+    /// Set once the test has been killed for running past `deadline`.
+    killed: Option<Deadline<'a>>,
     name: String,
     start: Instant,
     /// The test's context dir, under the run's temp dir. Never removed on its
@@ -417,16 +463,19 @@ impl PendingTest<'_> {
         self.child.wait().map(Some)
     }
 
-    /// Kill the test and mark it timed out if it has been running longer than
-    /// `timeout`.
+    /// Kill the test, and record why, if it has been running longer than its
+    /// deadline allows.
     ///
     /// A test whose shell has already exited is left for [`Self::reap`]: it
     /// finished, it just has not been noticed yet. The poll loop only gets
     /// here between reports, and a report can take far longer than a tick —
     /// replaying a failing test's 50MB of stderr does — so the clock alone
     /// would turn every test that ended while it was busy into a `TIME`.
-    fn enforce_timeout(&mut self, timeout: Duration) {
-        if self.timed_out || self.start.elapsed() <= timeout {
+    fn enforce_deadline(&mut self) {
+        let Some((limit, cause)) = self.deadline else {
+            return;
+        };
+        if self.killed.is_some() || self.start.elapsed() <= limit {
             return;
         }
         // An error here is not this check's to report: `reap` asks the same
@@ -435,7 +484,18 @@ impl PendingTest<'_> {
             return;
         }
         self.kill_tree();
-        self.timed_out = true;
+        self.killed = Some(cause);
+    }
+
+    /// How long until [`Self::enforce_deadline`] would kill the test, just
+    /// past the moment it is over its limit (the wait it bounds counts in
+    /// whole milliseconds). `None` with no deadline, or once it has fired.
+    fn until_deadline(&self) -> Option<Duration> {
+        let (limit, _) = self.deadline?;
+        if self.killed.is_some() {
+            return None;
+        }
+        Some(limit.saturating_sub(self.start.elapsed()) + Duration::from_millis(1))
     }
 }
 
@@ -678,11 +738,10 @@ pub fn run_all_tests<'a>(
             status.suspend(|| t.flush_new(false));
         }
 
-        // Kill any tests that have exceeded the wall-clock timeout.
-        if let Some(timeout) = config.timeout {
-            for pending in pending_list.iter_mut() {
-                pending.enforce_timeout(timeout);
-            }
+        // Kill any tests that have run past `--timeout` or their own wall
+        // bound.
+        for pending in pending_list.iter_mut() {
+            pending.enforce_deadline();
         }
 
         // Randomly pause/resume individual descendant processes to introduce
@@ -753,6 +812,12 @@ pub fn run_all_tests<'a>(
                         if config.verbose < 2 {
                             status.suspend(|| dump_xtrace_log(&result.name, &result.context));
                         }
+                        // A test killed at its wall bound failed that
+                        // condition, and was also stopped somewhere: the
+                        // condition first, then where it still was.
+                        if result.killed_at_bound {
+                            status.suspend(|| crate::diagnostics::print_violations(&result));
+                        }
                         status.suspend(|| crate::diagnostics::print_failure_snippet(&result));
                     }
                 }
@@ -791,11 +856,18 @@ pub fn run_all_tests<'a>(
             .collect();
         status.update(&running);
 
+        // Woken at the nearest deadline rather than up to a tick past it: a
+        // wall bound is a number the author chose, and a kill that lands
+        // 50ms late reports a run 50ms longer than it had to be.
+        let wake = pending_list
+            .iter()
+            .filter_map(PendingTest::until_deadline)
+            .fold(POLL_INTERVAL, Duration::min);
         let mut listeners: Vec<&mut seccomp::Listener> = pending_list
             .iter_mut()
             .filter_map(|p| p.listener.as_mut())
             .collect();
-        waiter.wait(POLL_INTERVAL, &mut listeners);
+        waiter.wait(wake, &mut listeners);
     }
 
     status.finish();
@@ -1056,7 +1128,8 @@ fn spawn_test<'a>(
 
     Ok(PendingTest {
         child,
-        timed_out: false,
+        deadline: deadline_of(spec.file, spec.name, config),
+        killed: None,
         name: display_name.clone(),
         start,
         context,
@@ -1076,12 +1149,11 @@ fn build_result<'a>(
     env: &RunEnv,
 ) -> TestResult<'a> {
     let duration = pending.start.elapsed();
-    let mut outcome = if pending.timed_out {
-        Outcome::Timeout
-    } else if status.success() {
-        Outcome::Pass
-    } else {
-        Outcome::Fail
+    let mut outcome = match pending.killed {
+        Some(Deadline::Timeout) => Outcome::Timeout,
+        Some(Deadline::WallBound(_)) => Outcome::Fail,
+        None if status.success() => Outcome::Pass,
+        None => Outcome::Fail,
     };
 
     // Read stats before dropping cgroup (which removes the directory).
@@ -1092,8 +1164,13 @@ fn build_result<'a>(
 
     // A decorator is a condition on a run of the test, and a run that failed
     // on its own — or was killed on the clock — is not one it says anything
-    // about: the numbers are those of a test that never got to the end.
+    // about: the numbers are those of a test that never got to the end. The
+    // one exception is the bound that killed it, which that end could only
+    // have broken further.
     let mut violations = Vec::new();
+    if let Some(Deadline::WallBound(condition)) = pending.killed {
+        violations.push(condition.killed_at_bound(duration));
+    }
     if outcome == Outcome::Pass {
         let conditions: Vec<&decorator::Condition> =
             pending.file.conditions_of(pending.test).collect();
@@ -1188,6 +1265,7 @@ fn build_result<'a>(
         resources,
         syscalls,
         violations,
+        killed_at_bound: matches!(pending.killed, Some(Deadline::WallBound(_))),
     }
     // pending drops here: a reaped child skips kill/wait, cgroup drops
     // removing the cgroup directory.
@@ -1831,6 +1909,7 @@ mod tests {
             resources: None,
             syscalls: None,
             violations: Vec::new(),
+            killed_at_bound: false,
         }
     }
 
@@ -3285,6 +3364,125 @@ EOF
     }
 
     #[test]
+    fn a_wall_bound_kills_the_test_there_as_a_violation() {
+        if overlay_mode().is_none() {
+            return;
+        }
+        let tmp = TempDir::new().unwrap();
+        let tf = parse_script(
+            tmp.path(),
+            "# attest(wall < 200ms, cpu < 1ms)\ntest_hang() {\n  sleep 60\n}\n",
+        );
+        let config = RunConfig {
+            parallel: 1,
+            // Only a fallback: the bound has to be what ends it.
+            timeout: Some(Duration::from_secs(30)),
+            ..RunConfig::default()
+        };
+
+        let started = Instant::now();
+        let results = run_all_tests(test_refs(&tf), &config).unwrap();
+        assert!(started.elapsed() < Duration::from_secs(10));
+        let r = &results[0];
+        assert_eq!(r.outcome, Outcome::Fail);
+        assert!(r.killed_at_bound);
+        assert!(r.duration >= Duration::from_millis(200));
+        assert!(!r.commands_succeeded());
+        // Only the bound that killed it: a killed run's other numbers are
+        // not those of a run that got to its end.
+        assert_eq!(r.violations.len(), 1);
+        assert_eq!(r.violations[0].condition.text, "wall < 200ms");
+        assert!(
+            r.violations[0]
+                .message
+                .ends_with("when killed at this bound"),
+            "{}",
+            r.violations[0].message
+        );
+    }
+
+    #[test]
+    fn a_tighter_timeout_is_still_a_timeout() {
+        if overlay_mode().is_none() {
+            return;
+        }
+        let tmp = TempDir::new().unwrap();
+        let tf = parse_script(
+            tmp.path(),
+            "# attest(wall < 30s)\ntest_hang() {\n  sleep 60\n}\n",
+        );
+        let config = RunConfig {
+            parallel: 1,
+            timeout: Some(Duration::from_millis(200)),
+            ..RunConfig::default()
+        };
+
+        let results = run_all_tests(test_refs(&tf), &config).unwrap();
+        assert_eq!(results[0].outcome, Outcome::Timeout);
+        assert!(!results[0].killed_at_bound);
+        assert!(results[0].violations.is_empty());
+    }
+
+    #[test]
+    fn a_wall_bound_kills_nothing_under_update_decorators() {
+        // That run is there to measure how long the test really takes; only
+        // `--timeout` ends it early.
+        if overlay_mode().is_none() {
+            return;
+        }
+        let tmp = TempDir::new().unwrap();
+        let tf = parse_script(
+            tmp.path(),
+            "# attest(wall < 50ms)\ntest_slow() {\n  sleep 0.3\n}\n",
+        );
+        let config = RunConfig {
+            parallel: 1,
+            timeout: Some(Duration::from_secs(30)),
+            update_decorators: true,
+            ..RunConfig::default()
+        };
+
+        let results = run_all_tests(test_refs(&tf), &config).unwrap();
+        let r = &results[0];
+        assert_eq!(r.outcome, Outcome::Pass);
+        assert!(!r.killed_at_bound);
+        assert!(r.duration >= Duration::from_millis(300));
+        assert_eq!(r.violations.len(), 1);
+        assert!(r.commands_succeeded());
+    }
+
+    #[test]
+    fn only_an_upper_wall_bound_sets_a_deadline() {
+        let tmp = TempDir::new().unwrap();
+        let tf = parse_script(
+            tmp.path(),
+            "# attest(wall > 1ms, cpu < 1ms)\ntest_a() {\n  true\n}\n\
+             # attest(wall <= 2s, 1ms < wall < 3s)\ntest_b() {\n  true\n}\n",
+        );
+        let none = RunConfig::default();
+        assert!(deadline_of(&tf, "test_a", &none).is_none());
+        let Some((limit, Deadline::WallBound(c))) = deadline_of(&tf, "test_b", &none) else {
+            panic!("expected the tighter wall bound");
+        };
+        assert_eq!(limit, Duration::from_secs(2));
+        assert_eq!(c.text, "wall <= 2s");
+
+        let timeout = RunConfig {
+            timeout: Some(Duration::from_secs(1)),
+            ..RunConfig::default()
+        };
+        assert!(matches!(
+            deadline_of(&tf, "test_b", &timeout),
+            Some((_, Deadline::Timeout))
+        ));
+        let updating = RunConfig {
+            update_decorators: true,
+            ..RunConfig::default()
+        };
+        assert!(deadline_of(&tf, "test_b", &updating).is_none());
+    }
+
+    #[test]
     fn timeout_spares_a_test_that_finished_before_it_was_noticed() {
         // The poll loop checks the clock before it reaps, and it can be busy
         // reporting for longer than the timeout. A test that exited in the
@@ -3311,8 +3509,9 @@ EOF
         }
         std::thread::sleep(Duration::from_millis(5));
 
-        pending.enforce_timeout(Duration::from_millis(1));
-        assert!(!pending.timed_out);
+        pending.deadline = Some((Duration::from_millis(1), Deadline::Timeout));
+        pending.enforce_deadline();
+        assert!(pending.killed.is_none());
 
         let status = pending.reap().unwrap().expect("exited above");
         let result = build_result(pending, status, &config, &env);

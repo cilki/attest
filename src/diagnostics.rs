@@ -50,8 +50,11 @@ pub fn print_failure_snippet(result: &TestResult) {
     }
 
     // A timed-out test did not fail a command; the highlighted line is simply
-    // where it was still running when the clock ran out.
-    let title = if result.outcome == Outcome::Timeout {
+    // where it was still running when the clock ran out — its own wall bound's
+    // clock, or the run's.
+    let title = if result.killed_at_bound {
+        "test killed at its wall bound"
+    } else if result.outcome == Outcome::Timeout {
         "test timed out"
     } else {
         "command failed"
@@ -1455,6 +1458,7 @@ mod tests {
             resources: None,
             syscalls: None,
             violations: vec![violation(&condition)],
+            killed_at_bound: false,
         };
 
         let hostile = |c: char| c.is_control() && c != '\n';

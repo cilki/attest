@@ -668,6 +668,61 @@ impl Condition {
             }
         }
     }
+
+    /// For a `wall` condition with an upper bound, the longest a run can
+    /// last and still satisfy it: past this, the condition is already
+    /// broken, so the runner kills the test there instead of waiting for it
+    /// (see [`Condition::killed_at_bound`]). `None` for any other condition.
+    pub fn wall_limit(&self) -> Option<Duration> {
+        let Kind::Quantity {
+            metric: Metric::Wall,
+            bounds,
+        } = &self.kind
+        else {
+            return None;
+        };
+        let bound = bounds.upper.as_ref()?;
+        // `wall <= X` holds up to X itself, `wall < X` only to just short of
+        // it: a run is over the limit once its elapsed time is past it.
+        let micros = if bound.inclusive {
+            bound.value
+        } else {
+            bound.value.saturating_sub(1)
+        };
+        Some(Duration::from_micros(micros))
+    }
+
+    /// The violation of a `wall` condition whose run was killed past its
+    /// [`Condition::wall_limit`] after `wall`: the upper bound is the one it
+    /// broke, and the elapsed time at the kill the measurement.
+    ///
+    /// # Panics
+    /// If the condition has no `wall_limit`.
+    pub fn killed_at_bound(&self, wall: Duration) -> Violation<'_> {
+        let Kind::Quantity {
+            metric: metric @ Metric::Wall,
+            bounds: Bounds {
+                upper: Some(bound), ..
+            },
+        } = &self.kind
+        else {
+            panic!("not a wall condition with an upper bound: {}", self.text);
+        };
+        let measured = wall.as_micros().try_into().unwrap_or(u64::MAX);
+        Violation {
+            condition: self,
+            message: format!(
+                "wall was {} when killed at this bound",
+                metric.unit().format(measured)
+            ),
+            detail: Detail::Quantity {
+                metric: *metric,
+                measured,
+                bound,
+                upper: true,
+            },
+        }
+    }
 }
 
 /// A condition that did not hold for a run of its test.
@@ -2033,6 +2088,48 @@ testX() {
         );
         assert_eq!(v.condition.text, "1ms < cpu < 2ms");
         assert_eq!(v.message, "cpu was 150us");
+    }
+
+    #[test]
+    fn wall_limit_is_the_last_moment_the_upper_bound_still_holds() {
+        let limit = |src: &str| one(src).conditions[0].wall_limit();
+        assert_eq!(
+            limit("#attest(wall < 2s)"),
+            Some(Duration::from_micros(1_999_999))
+        );
+        assert_eq!(limit("#attest(wall <= 2s)"), Some(Duration::from_secs(2)));
+        assert_eq!(
+            limit("#attest(1ms < wall < 5ms)"),
+            Some(Duration::from_micros(4_999))
+        );
+        assert_eq!(
+            limit("#attest(5ms > wall)"),
+            Some(Duration::from_micros(4_999))
+        );
+        // No upper bound, or not the clock: nothing to kill at.
+        assert_eq!(limit("#attest(wall > 1ms)"), None);
+        assert_eq!(limit("#attest(cpu < 2s)"), None);
+        assert_eq!(limit("#attest(syscalls not in {socket})"), None);
+    }
+
+    #[test]
+    fn killed_at_bound_breaks_the_upper_bound_with_the_elapsed_time() {
+        let d = one("#attest(1ms < wall < 200ms)");
+        let v = d.conditions[0].killed_at_bound(Duration::from_millis(203));
+        assert_eq!(v.message, "wall was 203.0ms when killed at this bound");
+        let Detail::Quantity {
+            metric,
+            measured,
+            bound,
+            upper,
+        } = v.detail
+        else {
+            panic!("expected a quantity violation");
+        };
+        assert_eq!(metric, Metric::Wall);
+        assert_eq!(measured, 203_000);
+        assert!(upper);
+        assert_eq!(bound.literal.text, "200ms");
     }
 
     #[test]

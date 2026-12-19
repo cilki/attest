@@ -185,6 +185,16 @@ Conditions are only checked for a test whose commands all succeeded. A test
 that failed on its own, or was killed by `--timeout`, is reported for that —
 the numbers belong to a run that never reached its end.
 
+An upper bound on `wall` is also the test's own timeout. Once the test has run
+past it the condition can no longer hold, so attest kills its process tree
+there instead of waiting for it to finish: a hung `curl` under
+`# attest(wall < 2s)` fails at 2s, not at `--timeout` or never. It is reported
+as a `FAIL` violating that condition (`wall was 2.0s when killed at this
+bound`), followed by the test's trace and where it still was, and the block's
+other conditions are not checked. Whichever of the bound and `--timeout` is
+shorter is the one that kills. Under `--update-decorators` the bound kills
+nothing, since that run is there to measure how long the test really takes.
+
 #### Syscalls and writes
 
 Two more conditions assert on *what* the run did rather than how much:
@@ -704,7 +714,9 @@ there isn't always the same thing:
 ### Other options
 
 - `--timeout SECS` — kill a test after this much wall-clock time and report it
-  as `TIME`
+  as `TIME`. A test whose `#attest(wall < …)` bound is shorter is killed at
+  that bound instead, as a failure of the condition (see
+  [Decorators](#decorators))
 - `--bail` — end the run at the first failure. The tests still in flight are
   abandoned rather than killed, so the run itself lasts as long as the slowest
   of them (see [Stopping a run early](#stopping-a-run-early))
@@ -1033,7 +1045,9 @@ A test that failed only a [decorator](#decorators) condition gets a different
 report: its commands all succeeded, so there is no xtrace to replay and no
 command to blame. Instead, one snippet per failed condition under `assertion
 on the run failed` underlines the condition itself, labelled with what the
-run measured.
+run measured. A test killed at its `wall` bound gets both: its xtrace, the
+`wall` condition's snippet, and then a snippet under `test killed at its wall
+bound` pointing at whatever it was running at the time.
 
 When the failing command is a comparison — `[`, `test` or `[[` with `=`, `==`,
 `!=`, `-eq`, `-ne`, `-lt`, `-le`, `-gt` or `-ge` — both operands are recovered

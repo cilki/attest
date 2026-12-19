@@ -941,6 +941,7 @@ mod tests {
             resources: None,
             syscalls: None,
             violations: Vec::new(),
+            killed_at_bound: false,
         }
     }
 
