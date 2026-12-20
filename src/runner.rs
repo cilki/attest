@@ -1391,13 +1391,29 @@ fn save_test_context(result: &TestResult, save_dir: &Path, submounts: &[overlay:
     // one's: a file the test no longer writes would still be there, read as
     // part of this run's delta. Clear it first — but only when it is one of
     // ours, since DIR is the user's choice and `--save-context .` puts a test
-    // named `tests` on top of their `./tests`.
-    if let Err(e) = remove_saved_context(&dst) {
-        warn!(
-            "failed to clear the context an earlier run saved for {}: {e}",
-            result.name
-        );
-        return;
+    // named `tests` on top of their `./tests`. Anything else at that name is
+    // not saved into at all: merging would leave an `xtrace.log` in it, and
+    // that is what makes the *next* run take it for ours and delete it whole.
+    match remove_saved_context(&dst) {
+        Ok(true) => {}
+        Ok(false) => {
+            // On stderr rather than in the debug log: the user asked for this
+            // copy, and has to learn it is not there before going to read it.
+            errln!(
+                "warning: not saving the context of {}: {} already exists and is not \
+                 a context attest saved",
+                output::escape_label(&result.name),
+                output::escape_label(&dst.to_string_lossy())
+            );
+            return;
+        }
+        Err(e) => {
+            warn!(
+                "failed to clear the context an earlier run saved for {}: {e}",
+                result.name
+            );
+            return;
+        }
     }
     // Created up front rather than as a side effect of the first copy: a test
     // that wrote nothing has no delta to copy at all, and the logs below
@@ -1445,13 +1461,21 @@ fn save_test_context(result: &TestResult, save_dir: &Path, submounts: &[overlay:
 /// there: a real directory (not a symlink to one) holding a regular
 /// `xtrace.log`, which every saved context has, since the runner creates the
 /// log for each test before it starts. Anything else at that name is left
-/// alone — the save then merges into it, as it always has.
-fn remove_saved_context(dst: &Path) -> std::io::Result<()> {
-    let log_is_file = std::fs::symlink_metadata(dst.join("xtrace.log")).is_ok_and(|m| m.is_file());
-    if overlay::is_real_dir(dst) && log_is_file {
-        std::fs::remove_dir_all(dst)?;
+/// alone. `Ok(true)` means `dst` is now free to save into: nothing was there,
+/// or an earlier save was and has been removed; `Ok(false)` that something
+/// else holds the name (a file, a symlink, a directory of the user's).
+fn remove_saved_context(dst: &Path) -> std::io::Result<bool> {
+    match std::fs::symlink_metadata(dst) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(true),
+        Err(e) => return Err(e),
+        Ok(_) => {}
     }
-    Ok(())
+    let log_is_file = std::fs::symlink_metadata(dst.join("xtrace.log")).is_ok_and(|m| m.is_file());
+    if !(overlay::is_real_dir(dst) && log_is_file) {
+        return Ok(false);
+    }
+    std::fs::remove_dir_all(dst)?;
+    Ok(true)
 }
 
 /// The clean per-test working directory inside a context dir.
@@ -3017,7 +3041,9 @@ EOF
     fn save_context_leaves_a_directory_it_did_not_save_alone() {
         // DIR is the user's: `--save-context .` lands a test named `tests` on
         // `./tests`. Only a directory that looks like a saved context (it holds
-        // an `xtrace.log`) is cleared; anything else is merged into, untouched.
+        // an `xtrace.log`) is cleared; anything else is not saved into at all.
+        // Merging into it would leave an `xtrace.log` behind, and the next run
+        // would then take the directory for a saved context and delete it.
         let save = TempDir::new().unwrap();
         let theirs = save.path().join("tests");
         fs::create_dir_all(&theirs).unwrap();
@@ -3027,14 +3053,20 @@ EOF
         let ctx = contexts.path().join("tests");
         fs::create_dir_all(&ctx).unwrap();
         fs::write(ctx.join("xtrace.log"), "+1: tests\n").unwrap();
+        let result = result_in(ctx, "tests");
 
-        save_test_context(&result_in(ctx, "tests"), save.path(), &[]);
-
-        assert_eq!(
-            fs::read_to_string(theirs.join("keep.sh")).unwrap(),
-            "precious"
-        );
-        assert!(theirs.join("xtrace.log").exists());
+        for run in ["first", "second"] {
+            save_test_context(&result, save.path(), &[]);
+            assert_eq!(
+                fs::read_to_string(theirs.join("keep.sh")).unwrap(),
+                "precious",
+                "the {run} save touched the user's directory"
+            );
+            assert!(
+                !theirs.join("xtrace.log").exists(),
+                "the {run} save merged into the user's directory"
+            );
+        }
 
         // Nor is a saved context reached through a symlink: the link is not
         // the earlier run's directory, and what it points at is not ours.
@@ -3042,8 +3074,11 @@ EOF
         fs::write(elsewhere.path().join("xtrace.log"), "not ours").unwrap();
         let link = save.path().join("test_linked");
         std::os::unix::fs::symlink(elsewhere.path(), &link).unwrap();
-        assert!(remove_saved_context(&link).is_ok());
+        assert!(!remove_saved_context(&link).unwrap());
         assert!(elsewhere.path().join("xtrace.log").exists());
+
+        // A name nothing holds is free to save into.
+        assert!(remove_saved_context(&save.path().join("test_new")).unwrap());
     }
 
     #[test]

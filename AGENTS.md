@@ -688,7 +688,10 @@ left alone with a warning).
   removed first (`remove_saved_context`) so the copy does not merge into it —
   but only when it is a real directory holding a regular `xtrace.log`, since
   DIR is the user's and `--save-context .` would otherwise put a test named
-  `tests` on top of `./tests`
+  `tests` on top of `./tests`. Anything else at that name means the test's
+  context is not saved, with a warning: merging into it would leave an
+  `xtrace.log` there, and the next run would take it for a saved context and
+  delete it whole
 - `--repeat N` — run each test N times (default: 1); combine with `--fuzz` to
   shake out flaky tests
 - `--fuzz [VALUE]` — randomly pause and resume each test's descendant processes
