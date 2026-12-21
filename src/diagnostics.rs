@@ -231,6 +231,13 @@ impl Highlight<'_> {
 /// `DEBUG` and `ERR` actions are not this case — bash traces them one `+`
 /// deeper, like a subshell, and [`parse_trace_line`] already skips those.
 ///
+/// Nor is a function from a file the test `source`d, whose `$LINENO` counts
+/// lines of that file: the runner's `PS4` puts the file's path in front of the
+/// `+` there (`/path/lib.sh+4: …`), so its lines are no trace lines of this
+/// script and are passed over like the test's own output. The test carries on
+/// once the function returns, so the scan does too, and a failure inside it is
+/// blamed on the test's call into it.
+///
 /// A file with no shebang may open a function on line 1, and then the trap's
 /// `+1:` *is* inside one — and used to put the snippet into whatever function
 /// that was, often another test entirely. That line is the function's header,
@@ -1052,6 +1059,19 @@ mod tests {
         .unwrap();
         assert_eq!(info.lineno, 5);
         assert_eq!(info.command, "false");
+    }
+
+    #[test]
+    fn parse_xtrace_blames_the_call_into_a_sourced_function() {
+        // `check` comes from a file the test sourced, so its lines are that
+        // file's and the runner's `PS4` puts its path in front of them. Line 5
+        // of *this* file is some other command of the same function; the
+        // command of the test's that failed is the call on line 10.
+        let log = "+20: test_x\n+8: source /t/lib.sh\n+10: check bad\n\
+                   /t/lib.sh+4: local v=bad\n/t/lib.sh+5: '[' bad = good ']'\n";
+        let info = failure_of(log, &one_function(12)).unwrap();
+        assert_eq!(info.lineno, 10);
+        assert_eq!(info.command, "check bad");
     }
 
     #[test]

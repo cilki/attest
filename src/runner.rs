@@ -1564,7 +1564,18 @@ fn build_runner_script(
 
     // Only now turn on xtrace, so the log starts at the test itself rather
     // than at the definitions and the setup above.
-    s.push_str("PS4='+$LINENO: '\n");
+    //
+    // `$LINENO` is a line of whichever file the command came from, so a
+    // function out of a file the test `source`s (an assertion library, say)
+    // traces line numbers of *that* file, which would otherwise be read as
+    // lines of this one. In front of the `+` goes the file bash says the
+    // command is from (`BASH_SOURCE`) unless it is `$0` — every function of
+    // this script is from `$0`, the top level from nowhere — so the test's own
+    // lines still read `+7: …` and a sourced one `/path/lib.sh+4: …`, which
+    // `diagnostics` does not take for a trace line of this script. Guarded by
+    // `+` because no other shell sets `BASH_SOURCE`, and under `set -u` a bare
+    // reference would be an error on every traced command.
+    s.push_str("PS4='${BASH_SOURCE+${BASH_SOURCE#\"$0\"}}+$LINENO: '\n");
     s.push_str("set -x\n");
     s.push_str(test_name);
     s.push('\n');
@@ -3738,6 +3749,35 @@ EOF
             last.starts_with("+7: "),
             "expected failing command on source line 7, got {last:?}"
         );
+    }
+
+    #[test]
+    fn a_failure_in_a_sourced_function_is_blamed_on_the_call() {
+        // An assertion helper the test sources from a file of its own: its
+        // `$LINENO` counts lines of lib.sh, and line 5 of lib.sh is line 5 of
+        // the test file too — the second `echo` of `helper`, which is where
+        // the snippet used to point. The failing command of the test's own is
+        // the `check bad` on line 10.
+        let tmp = TempDir::new().unwrap();
+        fs::write(
+            tmp.path().join("lib.sh"),
+            "# library\n# more\ncheck() {\n  local v=$1\n  [ \"$v\" = good ]\n}\n",
+        )
+        .unwrap();
+        let source = "#!/bin/bash\nhelper() {\n  echo helping\n  echo more\n  echo more\n}\n\
+                      test_lib() {\n  . \"${0%/*}/lib.sh\"\n  helper\n  check bad\n  echo after\n}\n";
+        let Some(r) = run_script(tmp.path(), source, "test_lib", &RunConfig::default()) else {
+            return;
+        };
+        assert!(!r.outcome.passed());
+
+        let xtrace = fs::read_to_string(r.context.join("xtrace.log")).unwrap();
+        let failure = crate::diagnostics::parse_xtrace_failure(&r.context, r.file)
+            .expect("a failure to point at");
+        assert_eq!(failure.lineno, 10, "xtrace was: {xtrace:?}");
+        // The test's own lines keep the plain `+N: ` the rest of the report
+        // (and anyone reading the replay) expects.
+        assert!(xtrace.contains("+9: helper\n"), "{xtrace:?}");
     }
 
     #[test]

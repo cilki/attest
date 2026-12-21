@@ -459,7 +459,13 @@
   front of its first command (`TestFile::headers`, which no body ever traces)
   count as outside it for this scan (`TestFile::running_function`) — only a
   one-line function on line 1 is still ambiguous. (`DEBUG`/`ERR` actions
-  trace at `++` depth and are already skipped as subshells.) A command the shell gives up on *during*
+  trace at `++` depth and are already skipped as subshells.) A function from
+  a file the test `source`s traces `$LINENO` of *that* file, so the runner's
+  `PS4` is `${BASH_SOURCE+${BASH_SOURCE#"$0"}}+$LINENO: `: the test's own
+  lines (all from `$0`) still read `+7: …`, a sourced file's read
+  `/path/lib.sh+4: …`, which is no trace line of the script, and a failure in
+  one is blamed on the test's call into it rather than on whatever line of
+  the test file shares its number. A command the shell gives up on *during*
   expansion — `$unset` under `set -u`, `${x:?}`, `$((1/0))`, a bad
   substitution — is never traced, so the last trace line is the command
   before it, which succeeded; what the shell prints instead is an error
