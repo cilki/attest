@@ -74,6 +74,10 @@ pub struct TestFile {
     /// used to reopen and re-read on every spawn, and so once more for every
     /// `--repeat`. The text this parse read is already the first line.
     pub shell: String,
+    /// The options the file's shebang gives [`TestFile::shell`]
+    /// (`#!/usr/bin/env -S bash -euo pipefail`), which the runner passes in
+    /// front of its `-c`.
+    pub shell_options: Vec<String>,
     /// The `#attest(...)` blocks in the file, each with the name of the test
     /// it sits above (see [`attach_decorators`]). A test may have several.
     pub decorators: Vec<(String, Decorator)>,
@@ -541,11 +545,13 @@ pub fn parse_test_file(path: &Path, scan: &Prescan) -> anyhow::Result<TestFile> 
     // spans it is cut with, the bounds a snippet clamps to and the shell that
     // runs it can never be out of step: the file is read once and all of them
     // come from that one read.
+    let (shell, shell_options) = crate::discovery::script_shell(&contents);
     Ok(TestFile {
         path: path.to_path_buf(),
         canonical_path: path.canonicalize().unwrap_or_else(|_| path.to_path_buf()),
         tests,
-        shell: crate::discovery::script_shell(&contents),
+        shell,
+        shell_options,
         decorators,
         test_lines,
         ..build_functions_source(&functions, &contents, &keep)

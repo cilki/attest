@@ -95,24 +95,73 @@ fn is_shell_script(path: &Path) -> bool {
 }
 
 /// The shell a shebang line asks for — `#!/bin/bash` and `#!/usr/bin/env bash`
-/// alike — or `None` when it names no shell we recognize, or is not a shebang
-/// at all.
+/// alike — with the options it passes that shell, or `None` when it names no
+/// shell we recognize, or is not a shebang at all.
 ///
 /// The one place that answers both questions asked of a shebang — whether the
 /// file is a shell script and which shell it wants — so the two can never
 /// disagree about an interpreter.
-fn shebang_shell(line: &str) -> Option<&str> {
+///
+/// `env -S` (`#!/usr/bin/env -S bash -euo pipefail`, the only portable way to
+/// give an `env` shebang options on Linux) names the shell after the `-S`.
+/// The options are split at whitespace in both forms — what `env -S` does,
+/// and what `#!/bin/bash -e -u` means even though the kernel would hand bash
+/// `-e -u` as one argument. What [`shell_options`] keeps of them is what the
+/// runner passes the shell.
+fn shebang_shell(line: &str) -> Option<(&str, Vec<String>)> {
     let mut parts = line.strip_prefix("#!")?.split_whitespace();
     let first = parts.next()?;
     let interpreter = if first.ends_with("/env") {
-        parts.next()?
+        match parts.next()? {
+            "-S" | "--split-string" => parts.next()?,
+            shell => shell,
+        }
     } else {
         first
     };
     let basename = interpreter
         .rsplit_once('/')
         .map_or(interpreter, |(_, base)| base);
-    matches!(basename, "sh" | "bash" | "zsh" | "dash" | "ash" | "ksh").then_some(interpreter)
+    if !matches!(basename, "sh" | "bash" | "zsh" | "dash" | "ash" | "ksh") {
+        return None;
+    }
+    Some((interpreter, shell_options(parts)))
+}
+
+/// The shebang options `words` the runner hands the shell in front of its
+/// `-c`, which is all of them but those the runner makes its own:
+///
+/// - A lone `-` or `--` only ends the options in front of the script path
+///   the kernel appends (`#!/bin/sh -`). The runner appends a `-c` instead,
+///   which behind a `-` would be read as the name of a script to run.
+/// - `x` and `v` (`-ex`, `-o xtrace`, `-o verbose`). The runner turns xtrace
+///   on itself, at the test: on from the start it would also trace the setup
+///   in front of the test, in a `PS4` nothing reads line numbers out of, and
+///   verbose echoes the whole script. Either buries the trace the failure
+///   report is read from.
+fn shell_options<'a>(words: impl Iterator<Item = &'a str>) -> Vec<String> {
+    let traces = |name: &str| matches!(name, "xtrace" | "verbose");
+    let mut words = words.peekable();
+    let mut options = Vec::new();
+    while let Some(word) = words.next() {
+        if matches!(word, "-" | "--") {
+            continue;
+        }
+        let Some(flags) = word.strip_prefix('-').filter(|f| !f.starts_with('-')) else {
+            options.push(word.to_owned());
+            continue;
+        };
+        // `-o NAME` takes the word after it, even at the end of `-euo`.
+        let flags = match flags.strip_suffix('o') {
+            Some(rest) if words.next_if(|name| traces(name)).is_some() => rest,
+            _ => flags,
+        };
+        let kept: String = flags.chars().filter(|c| !matches!(c, 'x' | 'v')).collect();
+        if !kept.is_empty() {
+            options.push(format!("-{kept}"));
+        }
+    }
+    options
 }
 
 /// The path `shell` execs as: itself when it contains a `/` and exists, else
@@ -174,7 +223,12 @@ pub(crate) fn resolve_shell(shell: &str) -> String {
 /// The shell to run the script `source` under: the one its shebang names if
 /// that shell is installed (at the path it names, or else on `PATH`),
 /// `/bin/sh` when it is not, and `bash` when the file carries no shebang this
-/// recognizes.
+/// recognizes — together with the options the shebang gives it, which go in
+/// front of the runner's `-c`. `#!/usr/bin/env -S bash -euo pipefail` is how
+/// a script asks for strict mode, and running its tests without `pipefail`
+/// would pass every `false | grep` assertion in it. A shebang whose shell is
+/// missing loses its options along with its shell: `/bin/sh` is not obliged
+/// to understand an option of `zsh`'s.
 ///
 /// Derived from the script's *text*, not from its path. By the time the answer
 /// is needed the file has already been read whole and parsed
@@ -184,13 +238,20 @@ pub(crate) fn resolve_shell(shell: &str) -> String {
 /// same text the sourced script is cut from also keeps the two in step: a file
 /// edited mid-run could otherwise have its new shell paired with its old
 /// functions.
-pub(crate) fn script_shell(source: &str) -> String {
-    let named = source
+pub(crate) fn script_shell(source: &str) -> (String, Vec<String>) {
+    let (named, options) = source
         .lines()
         .next()
         .and_then(shebang_shell)
-        .unwrap_or("bash");
-    resolve_shell(named)
+        .unwrap_or(("bash", Vec::new()));
+    let shell = resolve_shell(named);
+    let base = |path: &str| Path::new(path).file_name().map(ToOwned::to_owned);
+    let options = if base(&shell) == base(named) {
+        options
+    } else {
+        Vec::new()
+    };
+    (shell, options)
 }
 
 #[cfg(test)]
@@ -411,39 +472,89 @@ mod tests {
 
     #[test]
     fn shebang_names_its_shell() {
+        fn shell(line: &str) -> Option<&str> {
+            shebang_shell(line).map(|(shell, _)| shell)
+        }
         // The shell a shebang asks for, exactly as written — the `env` form
         // names the shell rather than `env` itself.
-        assert_eq!(shebang_shell("#!/bin/bash"), Some("/bin/bash"));
-        assert_eq!(shebang_shell("#!/usr/bin/env bash"), Some("bash"));
-        assert_eq!(shebang_shell("#!/bin/sh"), Some("/bin/sh"));
-        assert_eq!(shebang_shell("#! /bin/sh -e"), Some("/bin/sh"));
-        for shell in ["zsh", "dash", "ash", "ksh"] {
-            let direct = format!("#!/bin/{shell}");
-            assert_eq!(shebang_shell(&direct), Some(&direct[2..]));
-            let env = format!("#!/usr/bin/env {shell}");
-            assert_eq!(shebang_shell(&env), Some(shell));
+        assert_eq!(shell("#!/bin/bash"), Some("/bin/bash"));
+        assert_eq!(shell("#!/usr/bin/env bash"), Some("bash"));
+        assert_eq!(shell("#!/bin/sh"), Some("/bin/sh"));
+        assert_eq!(shell("#! /bin/sh -e"), Some("/bin/sh"));
+        // `env -S` is how an `env` shebang passes options on Linux: the shell
+        // is the word after the `-S`, not the `-S`.
+        assert_eq!(shell("#!/usr/bin/env -S bash -euo pipefail"), Some("bash"));
+        assert_eq!(shell("#!/usr/bin/env --split-string sh -e"), Some("sh"));
+        for name in ["zsh", "dash", "ash", "ksh"] {
+            let direct = format!("#!/bin/{name}");
+            assert_eq!(shell(&direct), Some(&direct[2..]));
+            let env = format!("#!/usr/bin/env {name}");
+            assert_eq!(shell(&env), Some(name));
         }
         // Not a shell, not a shebang at all, or a shebang naming nothing.
         for line in [
             "#!/usr/bin/python3",
             "#!/usr/bin/env ruby",
             "#!/usr/bin/env node",
+            "#!/usr/bin/env -S python3 -u",
             "echo hi",
             "#!",
             "#!/usr/bin/env",
+            "#!/usr/bin/env -S",
         ] {
             assert_eq!(shebang_shell(line), None, "{line:?}");
         }
     }
 
     #[test]
+    fn shebang_passes_its_options_to_the_shell() {
+        let options = |line| shebang_shell(line).unwrap().1;
+        assert_eq!(options("#!/bin/bash"), Vec::<String>::new());
+        assert_eq!(options("#!/bin/bash -eu"), ["-eu"]);
+        assert_eq!(options("#!/bin/bash -e -u"), ["-e", "-u"]);
+        assert_eq!(
+            options("#!/usr/bin/env -S bash -euo pipefail"),
+            ["-euo", "pipefail"]
+        );
+        assert_eq!(options("#!/bin/bash --posix -e"), ["--posix", "-e"]);
+        // Only the end of the options, which the runner's `-c` would read as
+        // a script name behind.
+        assert_eq!(options("#!/bin/sh -"), Vec::<String>::new());
+        assert_eq!(options("#!/bin/sh -e --"), ["-e"]);
+        // Tracing is the runner's to switch on, at the test.
+        assert_eq!(options("#!/bin/bash -x"), Vec::<String>::new());
+        assert_eq!(options("#!/bin/bash -exv"), ["-e"]);
+        assert_eq!(options("#!/bin/bash -o xtrace -u"), ["-u"]);
+        assert_eq!(options("#!/bin/bash -eo verbose"), ["-e"]);
+        assert_eq!(
+            options("#!/usr/bin/env -S bash -euxo pipefail"),
+            ["-euo", "pipefail"]
+        );
+    }
+
+    #[test]
+    fn an_env_split_string_shebang_is_a_shell_script() {
+        let tmp = TempDir::new().unwrap();
+        let file = tmp.path().join("strict");
+        fs::write(
+            &file,
+            "#!/usr/bin/env -S bash -euo pipefail
+echo hi
+",
+        )
+        .unwrap();
+        assert!(is_shell_script(&file));
+    }
+
+    #[test]
     fn script_shell_resolves_the_shell_its_shebang_names() {
+        let shell = |source| script_shell(source).0;
         // The shebang decides, and the shell it names is used as written.
-        assert_eq!(script_shell("#!/bin/sh\necho hi\n"), "/bin/sh");
+        assert_eq!(shell("#!/bin/sh\necho hi\n"), "/bin/sh");
         // A shell that is not where the shebang says is still that shell: it
         // is taken from PATH (no /bin/bash on NixOS), not swapped for /bin/sh.
         assert_eq!(
-            script_shell("#!/no/such/bash\necho hi\n"),
+            shell("#!/no/such/bash\necho hi\n"),
             which::which("bash").unwrap().to_str().unwrap()
         );
         // One that is nowhere at all falls back to /bin/sh, rather than
@@ -454,7 +565,32 @@ mod tests {
         );
         // No shebang, or one naming something that is not a shell: bash.
         for source in ["echo hi\n", "#!/usr/bin/python3\nprint('hi')\n", ""] {
-            assert_eq!(script_shell(source), resolve_shell("bash"), "{source:?}");
+            assert_eq!(
+                script_shell(source),
+                (resolve_shell("bash"), vec![]),
+                "{source:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn script_shell_keeps_the_options_only_for_the_shell_they_were_for() {
+        assert_eq!(
+            script_shell("#!/usr/bin/env -S bash -o pipefail\n"),
+            (resolve_shell("bash"), vec!["-o".into(), "pipefail".into()])
+        );
+        // Found on PATH under the name the shebang gave: still that shell.
+        assert_eq!(script_shell("#!/no/such/bash -u\n").1, ["-u"]);
+        // Fallen back to /bin/sh: the options were another shell's. Which
+        // shells are missing depends on the host, so take one that is.
+        if let Some(missing) = ["zsh", "ksh", "ash", "dash"]
+            .into_iter()
+            .find(|name| which::which(name).is_err())
+        {
+            assert_eq!(
+                script_shell(&format!("#!/no/such/{missing} -o foo\n")),
+                ("/bin/sh".to_owned(), vec![])
+            );
         }
     }
 
@@ -473,7 +609,7 @@ mod tests {
         let sh = resolve_shell("sh");
         assert!(Path::new(&sh).is_absolute(), "{sh:?}");
         assert_eq!(Path::new(&sh), which::which("sh").unwrap());
-        let env_sh = script_shell("#!/usr/bin/env sh\necho hi\n");
+        let env_sh = script_shell("#!/usr/bin/env sh\necho hi\n").0;
         assert!(Path::new(&env_sh).is_absolute(), "{env_sh:?}");
     }
 }

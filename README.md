@@ -84,7 +84,9 @@ consequences:
   `set -e` (that is what makes every statement an assertion) and `set -x`, and
   nothing else — in particular `pipefail` is off, so `false | true` *passes*.
   To assert on a pipeline, enable it in the test itself, the way
-  `examples/race_condition.test` does:
+  `examples/race_condition.test` does, or ask for it in the shebang
+  (`#!/usr/bin/env -S bash -o pipefail`, see below), which is the one place
+  above the functions that is not dropped:
 
   ```sh
   testGrepQ() {
@@ -573,6 +575,13 @@ Each test runs under the shell its file's shebang asks for, falling back to
 recognized shebang. A shell that isn't at the path the shebang gives is looked
 for on `PATH` by name first, so `#!/bin/bash` still gets bash on a system that
 installs it elsewhere (NixOS, Guix).
+
+The options a shebang gives its shell are the test's too, so a file that opens
+with `#!/usr/bin/env -S bash -euo pipefail` (or `#!/bin/bash -eu`) runs its
+tests in strict mode, the way it runs on its own. The exceptions are the
+tracing options — `-x`, `-v`, `-o xtrace`, `-o verbose` — since attest turns
+xtrace on itself, at the test, and a lone `-` or `--`. A shebang whose shell
+isn't installed loses its options with it: `/bin/sh` needn't understand them.
 
 By default you get a progress bar while the run is in flight, a summary at the
 end, and a report for each failure. Add `-v` if you also want a PASS/FAIL line

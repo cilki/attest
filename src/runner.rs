@@ -1030,15 +1030,13 @@ fn spawn_test<'a>(
         &config.bin_dirs,
         &config.strace,
     );
-    // <shell> -c <script> <path>: the operand after the script is $0, so
-    // inside the test functions it names the original file.
+    // <shell> [shebang options] -c <script> <path>: the operand after the
+    // script is $0, so inside the test functions it names the original file.
     let source = spec.file.canonical_path.to_str().unwrap_or("bash");
-    let mut spawn = Spawn::new(
-        shell,
-        &[shell, "-c", &runner_content, source],
-        stdout_log,
-        xtrace_log,
-    )?;
+    let mut argv = vec![shell.as_str()];
+    argv.extend(spec.file.shell_options.iter().map(String::as_str));
+    argv.extend(["-c", &runner_content, source]);
+    let mut spawn = Spawn::new(shell, &argv, stdout_log, xtrace_log)?;
     // bash fills in an unset `SHELL` from the passwd database at startup, and
     // glibc asks nscd first — a `socket` and a `connect` that the test never
     // made, in the very syscall log a `syscalls not in {socket}` condition is
@@ -2457,6 +2455,46 @@ mod tests {
             stdout, "parsed ran\n",
             "the spawn did not exec the shell the file was parsed with"
         );
+    }
+
+    /// The options a shebang gives its shell are the test's too: a file that
+    /// asks for strict mode (`env -S bash -euo pipefail`) has its pipelines
+    /// fail on a failed producer, and its unset variables be errors, exactly
+    /// as when the script is run on its own.
+    #[test]
+    fn a_test_runs_with_the_options_its_shebang_gives_the_shell() {
+        let tmp = TempDir::new().unwrap();
+        let script = "#!/usr/bin/env -S bash -euo pipefail\n\
+                      test_pipe() {\n  false | true\n}\n\
+                      test_unset() {\n  echo \"$NO_SUCH_VARIABLE_XYZ\"\n}\n\
+                      test_ok() {\n  true | true\n}\n";
+        let Some(pipe) = run_script(tmp.path(), script, "test_pipe", &RunConfig::default()) else {
+            return;
+        };
+        assert!(
+            !pipe.outcome.passed(),
+            "pipefail from the shebang was dropped"
+        );
+        let unset = run_script(tmp.path(), script, "test_unset", &RunConfig::default()).unwrap();
+        assert!(!unset.outcome.passed(), "-u from the shebang was dropped");
+        let ok = run_script(tmp.path(), script, "test_ok", &RunConfig::default()).unwrap();
+        assert!(
+            ok.outcome.passed(),
+            "the runner's own script broke under -u"
+        );
+    }
+
+    /// `#!/bin/sh -` ends the shell's options in front of the script path the
+    /// kernel would append; passed on in front of the runner's `-c`, it would
+    /// make bash take `-c` for the name of a script to run.
+    #[test]
+    fn a_shebang_ending_its_options_still_runs() {
+        let tmp = TempDir::new().unwrap();
+        let script = "#!/bin/sh -\ntest_x() {\n  true\n}\n";
+        let Some(result) = run_script(tmp.path(), script, "test_x", &RunConfig::default()) else {
+            return;
+        };
+        assert!(result.outcome.passed());
     }
 
     /// A stand-in for the shell issue #93 is about: one with no `.`, no

@@ -66,12 +66,18 @@
   functions, not just `.test` files. Owns every rule about shebangs and
   shells, so the "is this a shell script" and "which shell does it want"
   answers cannot disagree: `shebang_shell` reads the interpreter out of a
-  shebang line (`#!/usr/bin/env bash` included) and `script_shell` turns a
+  shebang line (`#!/usr/bin/env bash` and `#!/usr/bin/env -S bash -eu`
+  included) with its options (`shell_options`: whitespace-split, minus a lone
+  `-`/`--`, which would turn the runner's `-c` into a script name, and minus
+  `x`/`v`, since xtrace on from the start would trace the runner's setup and
+  bury the trace the report reads) and `script_shell` turns a
   script's *text* into the shell to exec it with — the shebang's shell if it
   is installed — at the path the shebang names, or else under its base name
   on `PATH`, since `#!/bin/bash` on NixOS is asking for a bash that lives
   elsewhere — `/bin/sh` if it is not, `bash` when there is no recognized
-  shebang. It takes the text and not the path because by then the file has
+  shebang — plus the options, kept only when the shell resolved is the one
+  they were written for (`TestFile::shell_options`, passed in front of the
+  runner's `-c`, so `pipefail` in the shebang is `pipefail` in the test). It takes the text and not the path because by then the file has
   been read whole and parsed anyway; the runner used to reopen and re-read it
   for the first line on every spawn, once more for every `--repeat`.
   `resolve_shell` remembers what each shell name resolved to: every file that
@@ -614,7 +620,8 @@ everything else), so top-level code in a test file never runs: globals, `trap`s
 and `set` options have to live inside a function. The generated runner script
 enables `set -e` and `set -x` and nothing more — `pipefail` in particular is
 off, so a test asserting on a pipeline must set it itself (see
-`examples/race_condition.test`). The one thing it adds to the definitions is
+`examples/race_condition.test`) or have the shebang pass it to the shell
+(`#!/usr/bin/env -S bash -o pipefail`; see `src/discovery.rs`). The one thing it adds to the definitions is
 `parser::NEGATION_GUARD`: POSIX exempts a `!` pipeline from `set -e`, so a
 foreground statement that is nothing but a negated pipeline gets
 ` || (exit 1) 2>/dev/null` appended where it ends (issue #113) — a subshell
