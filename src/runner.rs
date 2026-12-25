@@ -322,6 +322,8 @@ pub struct TestResult<'a> {
     /// snippet out of the script this holds, and `--add-decorators` finds the
     /// test's definition line and existing blocks in it.
     pub file: &'a crate::parser::TestFile,
+    /// Which of the test's `--repeat` runs this was, counting from 1.
+    pub run: u64,
     pub outcome: Outcome,
     pub duration: Duration,
     pub context: PathBuf,
@@ -416,6 +418,7 @@ struct PendingTest<'a> {
     /// The shell function's name, as written in the file (the display name
     /// may be qualified and numbered).
     test: &'a str,
+    run: u64,
     cgroup: Option<crate::cgroup::TestCgroup>,
     /// Where the test's syscalls are heard, for a test with a `syscalls`
     /// condition on a kernel with seccomp user notification. Serviced by
@@ -619,6 +622,8 @@ pub struct TestSpec<'a> {
     /// Name of the shell function to invoke, as written in the file.
     pub name: &'a str,
     pub file: &'a crate::parser::TestFile,
+    /// Which of the test's `--repeat` runs this is, counting from 1.
+    pub run: u64,
 }
 
 pub fn run_all_tests<'a>(
@@ -1133,6 +1138,7 @@ fn spawn_test<'a>(
         context,
         file: spec.file,
         test: spec.name,
+        run: spec.run,
         cgroup,
         listener,
     })
@@ -1257,6 +1263,7 @@ fn build_result<'a>(
         name: std::mem::take(&mut pending.name),
         test: pending.test,
         file: pending.file,
+        run: pending.run,
         outcome,
         duration,
         context: std::mem::take(&mut pending.context),
@@ -1867,6 +1874,7 @@ mod tests {
             display: display.to_string(),
             name,
             file: tf,
+            run: 1,
         }
     }
 
@@ -1936,6 +1944,7 @@ mod tests {
             name: name.to_string(),
             test: name,
             file: crate::parser::TestFile::empty(),
+            run: 1,
             outcome: Outcome::Fail,
             duration: Duration::from_millis(1),
             context,

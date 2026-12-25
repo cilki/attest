@@ -547,10 +547,17 @@
   annotate-snippets' own switch), and
   `--json` carries no styling either way. Also holds
   the `--json` JSONL encoder (`print_test_result_json`): one object per test with
-  `name`, `file`, `status` (`pass`/`fail`/`timeout`), `duration_ms`, `stdout`,
+  `name`, `file`, `selector`, `run` (the `--repeat` index, from 1), `status`
+  (`pass`/`fail`/`timeout`), `duration_ms`, `stdout`,
   `xtrace`, `strace`, `resources` and `violations` (always a list; a decorator
   failure is a plain `fail` with the detail there). The schema is documented in
   the README, so keep both in step when changing it.
+  `summary` builds the end-of-run report. Under `--repeat` (inferred from a
+  result whose `run` is past 1) it puts the tests that did not pass every run
+  above the totals, flaky ones apart from those that failed every run. `tally`
+  folds the results by canonical path and function name, as
+  `decorate::plan_additions` does, since the display name differs per run, and
+  counts only finished runs, so `--bail` shortens the "of N".
   Test names and discovered file names go into a report line through
   `escape_label`, which spells their control characters `\xNN`: both are
   arbitrary bytes from the tree (a shell takes almost anything as a function
@@ -706,7 +713,8 @@ left alone with a warning).
   `xtrace.log` there, and the next run would take it for a saved context and
   delete it whole
 - `--repeat N` — run each test N times (default: 1); combine with `--fuzz` to
-  shake out flaky tests
+  shake out flaky tests. The summary then lists each test that did not pass
+  every run, with its failure count
 - `--fuzz [VALUE]` — randomly pause and resume each test's descendant processes
   (`SIGSTOP`/`SIGCONT`) to introduce timing non-determinism. Optional
   aggressiveness in (0,1); higher pauses more often (default: 0.5). The

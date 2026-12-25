@@ -688,6 +688,7 @@ fn main() -> anyhow::Result<()> {
                         display,
                         name,
                         file,
+                        run: i,
                     });
                 }
             }

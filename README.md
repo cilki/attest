@@ -729,7 +729,8 @@ there isn't always the same thing:
 - `--bail` — end the run at the first failure. The tests still in flight are
   abandoned rather than killed, so the run itself lasts as long as the slowest
   of them (see [Stopping a run early](#stopping-a-run-early))
-- `--repeat N` — run each test N times
+- `--repeat N` — run each test N times, and list the tests that didn't pass
+  every run above the results (see [Fuzz testing](#fuzz-testing))
 - `--json` — print one JSON object per test instead of the colored output
   (schema below)
 - `--override SPEC` — copy a binary into the test's `bin/` dir so tests resolve
@@ -810,6 +811,9 @@ Every object carries the same keys:
 - `name` — display name of the test, verbatim (the terminal output escapes
   control characters in it, this does not)
 - `file` — absolute path of the script the test was found in
+- `selector` — the test as `attest list` prints it, which can be passed back as
+  a target. The same for every `--repeat` run of a test, unlike `name`
+- `run` — which of the test's `--repeat` runs this was, counting from 1
 - `status` — `pass`, `fail`, or `timeout` (the `--timeout` was exceeded)
 - `duration_ms` — wall-clock time of the test, in milliseconds
 - `stdout` — everything the test wrote to stdout
@@ -841,6 +845,13 @@ or one side is too big to diff). A test with any is
 `--update-decorators`, where it is `pass` and the entry says what was
 rewritten (unless one of its violations has no number to rewrite), and for a
 `stdout` violation under `--update-snapshots`. The list of edits then goes to stderr, so stdout stays JSONL.
+
+Under `--repeat`, group by `selector` to see how often each test failed:
+
+```sh
+attest . --repeat 10 --json |
+  jq -sc 'group_by(.selector)[] | {selector: .[0].selector, runs: length, failed: map(select(.status != "pass")) | length}'
+```
 
 The exit status is unchanged by `--json`: 1 if any test failed, 0 otherwise.
 
@@ -934,9 +945,20 @@ PASS  testGrepQ#9                              (2.68s)
 FAIL  testGrepQ#10                             (2.08s)
       cpu=6.2ms+6.2ms  mem=2.6MiB  pids=5
 
-Results: 4 passed, 6 failed, 10 total
+Flaky (passed some runs, failed others):
+  examples/race_condition.test/testGrepQ  6 of 10 failed
+
+Results: 4 passed, 6 failed, 10 total (1 of 1 tests did not pass every run)
 Time:   36.35s
 ```
+
+With `--repeat`, the tests that didn't pass every run are listed above the
+results: the flaky ones, most failures first, apart from those that failed every
+run and so are broken rather than flaky. Timeouts count as failures and are also
+given separately (`3 of 10 failed (1 timed out)`), and under `--bail` only the
+runs that finished are counted. Each test is printed as `attest list` prints it,
+so you can paste it back to dig into that one:
+`attest --fuzz --repeat 50 examples/race_condition.test/testGrepQ`.
 
 We were able to shake out the race condition by adding random delays in the
 test. The `grep -q` example above is obviously contrived, but imagine you were

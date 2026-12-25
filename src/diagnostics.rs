@@ -1472,6 +1472,7 @@ mod tests {
             name: "test_x".into(),
             test: "test_x",
             file: &file,
+            run: 1,
             outcome: Outcome::Fail,
             duration: std::time::Duration::ZERO,
             context: std::path::PathBuf::new(),

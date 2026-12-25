@@ -733,6 +733,7 @@ mod tests {
             name: test.to_string(),
             test,
             file,
+            run: 1,
             outcome: Outcome::Pass,
             duration: Duration::from_millis(1),
             context: PathBuf::from("/nonexistent"),

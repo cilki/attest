@@ -673,6 +673,11 @@ impl serde::Serialize for TestResultJson<'_> {
         let mut map = serializer.serialize_map(None)?;
         map.serialize_entry("name", &result.name)?;
         map.serialize_entry("file", &result.file.canonical_path.display().to_string())?;
+        map.serialize_entry(
+            "selector",
+            &crate::parser::selector(&result.file.path, result.test),
+        )?;
+        map.serialize_entry("run", &result.run)?;
         map.serialize_entry("status", status)?;
         map.serialize_entry("duration_ms", &(result.duration.as_millis() as u64))?;
         map.serialize_entry("stdout", &LogField(result.context.join("stdout.log")))?;
@@ -794,25 +799,106 @@ fn print_resource_stats(r: &crate::cgroup::ResourceStats) {
 }
 
 pub fn print_summary(results: &[TestResult], wall_duration: Duration) {
+    outln!("{}", summary(results, wall_duration, out_palette()));
+}
+
+/// The end-of-run report: under `--repeat`, which tests did not pass every
+/// run (see [`tally`]), then the totals.
+fn summary(results: &[TestResult], wall_duration: Duration, palette: Palette) -> String {
     let passed = results.iter().filter(|r| r.outcome.passed()).count();
     let failed = results.len() - passed;
     let Palette {
         green, red, reset, ..
-    } = out_palette();
+    } = palette;
 
-    outln!();
-    if failed > 0 {
-        outln!(
-            "Results: {green}{passed} passed{reset}, {red}{failed} failed{reset}, {} total",
-            results.len()
+    let mut out = String::from("\n");
+    let mut unsteady = String::new();
+    // Only a run that got past some test's first pass has anything to tally:
+    // otherwise each test ran at most once and its result line said it all.
+    if failed > 0 && results.iter().any(|r| r.run > 1) {
+        let tallies = tally(results);
+        let tests = tallies.len();
+        let (failing, mut flaky): (Vec<_>, Vec<_>) = tallies
+            .into_iter()
+            .filter(|t| t.failed > 0)
+            .partition(|t| t.failed == t.runs);
+        // The most reproducible race first; ties stay in file order.
+        flaky.sort_by_key(|t| std::cmp::Reverse(t.failed));
+        unsteady = format!(
+            " ({} of {tests} tests did not pass every run)",
+            flaky.len() + failing.len()
         );
-    } else {
-        outln!(
-            "Results: {green}{passed} passed{reset}, {} total",
-            results.len()
-        );
+
+        let width = flaky
+            .iter()
+            .chain(&failing)
+            .map(|t| t.selector.chars().count())
+            .max()
+            .unwrap_or(0);
+        for (heading, tallies) in [
+            ("Flaky (passed some runs, failed others):", flaky),
+            ("Failing (failed every run):", failing),
+        ] {
+            if tallies.is_empty() {
+                continue;
+            }
+            out.push_str(&format!("{heading}\n"));
+            for t in tallies {
+                out.push_str(&format!(
+                    "  {:<width$}  {red}{} of {} failed{reset}",
+                    t.selector, t.failed, t.runs
+                ));
+                if t.timed_out > 0 {
+                    out.push_str(&format!(" ({} timed out)", t.timed_out));
+                }
+                out.push('\n');
+            }
+            out.push('\n');
+        }
     }
-    outln!("Time:   {}", format_duration(wall_duration));
+
+    out.push_str(&format!("Results: {green}{passed} passed{reset}, "));
+    if failed > 0 {
+        out.push_str(&format!("{red}{failed} failed{reset}, "));
+    }
+    out.push_str(&format!(
+        "{} total{unsteady}\nTime:   {}",
+        results.len(),
+        format_duration(wall_duration)
+    ));
+    out
+}
+
+/// How one test's `--repeat` runs came out.
+struct Tally {
+    /// The test as `list` prints it, so it can be pasted back as a target.
+    selector: String,
+    /// The runs that finished, which `--bail` can leave short of `--repeat`.
+    runs: usize,
+    /// The runs that did not pass, timeouts included.
+    failed: usize,
+    timed_out: usize,
+}
+
+/// Fold a run's results into one [`Tally`] per test, in file order. Keyed by
+/// the file and the function rather than the display name, which is different
+/// for every run of the same test.
+fn tally(results: &[TestResult]) -> Vec<Tally> {
+    let mut tallies: BTreeMap<(&Path, &str), Tally> = BTreeMap::new();
+    for r in results {
+        let t = tallies
+            .entry((&r.file.canonical_path, r.test))
+            .or_insert_with(|| Tally {
+                selector: escape_label(&crate::parser::selector(&r.file.path, r.test)).into_owned(),
+                runs: 0,
+                failed: 0,
+                timed_out: 0,
+            });
+        t.runs += 1;
+        t.failed += usize::from(!r.outcome.passed());
+        t.timed_out += usize::from(r.outcome == Outcome::Timeout);
+    }
+    tallies.into_values().collect()
 }
 
 /// Print each `(file, test name)` pair as the `<file>/<test>` form `--filter`
@@ -928,6 +1014,7 @@ mod tests {
     fn result_in<'a>(context: &Path, name: &'a str) -> TestResult<'a> {
         static FILE: std::sync::LazyLock<crate::parser::TestFile> =
             std::sync::LazyLock::new(|| crate::parser::TestFile {
+                path: PathBuf::from("./a b.test"),
                 canonical_path: PathBuf::from("/repo/a b.test"),
                 ..Default::default()
             });
@@ -935,6 +1022,7 @@ mod tests {
             name: name.to_string(),
             test: name,
             file: &FILE,
+            run: 1,
             outcome: Outcome::Timeout,
             duration: Duration::from_millis(1500),
             context: context.to_path_buf(),
@@ -943,6 +1031,107 @@ mod tests {
             violations: Vec::new(),
             killed_at_bound: false,
         }
+    }
+
+    /// Results of `--repeat`ed tests: one per letter of each test's `runs`,
+    /// `P`ass, `F`ail or `T`imeout, reported under the `#N` display names a
+    /// real run gives them.
+    fn repeated<'a>(tests: &[(&'a crate::parser::TestFile, &'a str, &str)]) -> Vec<TestResult<'a>> {
+        let mut results = Vec::new();
+        for &(file, test, runs) in tests {
+            for (run, outcome) in (1..).zip(runs.chars()) {
+                results.push(TestResult {
+                    name: format!("{test}#{run}"),
+                    file,
+                    run,
+                    outcome: match outcome {
+                        'P' => Outcome::Pass,
+                        'F' => Outcome::Fail,
+                        _ => Outcome::Timeout,
+                    },
+                    ..result_in(Path::new("/nonexistent"), test)
+                });
+            }
+        }
+        results
+    }
+
+    fn test_file(path: &str) -> crate::parser::TestFile {
+        crate::parser::TestFile {
+            path: PathBuf::from(path),
+            canonical_path: Path::new("/repo").join(path),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn summary_tells_flaky_tests_from_failing_ones_under_repeat() {
+        // `testSame` is in both files: a tally that went by name would fold
+        // the two into one.
+        let (a, b) = (test_file("./a/x.test"), test_file("./b/x.test"));
+        let mut results = repeated(&[
+            (&a, "testSame", "PTPP"),
+            (&a, "testSteady", "PPPP"),
+            (&b, "testBroken", "FFTF"),
+            (&b, "testSame", "FPFT"),
+        ]);
+        // Results arrive in the order the runs finish, not grouped by test.
+        results.reverse();
+        assert_eq!(
+            summary(&results, Duration::from_millis(1500), Palette::PLAIN),
+            "
+Flaky (passed some runs, failed others):
+  b/x.test/testSame    3 of 4 failed (1 timed out)
+  a/x.test/testSame    1 of 4 failed (1 timed out)
+
+Failing (failed every run):
+  b/x.test/testBroken  4 of 4 failed (1 timed out)
+
+Results: 8 passed, 8 failed, 16 total (3 of 4 tests did not pass every run)
+Time:   1.50s"
+        );
+    }
+
+    #[test]
+    fn summary_tallies_only_the_runs_that_finished() {
+        // `--bail` ends a run short of `--repeat`.
+        let a = test_file("x.test");
+        let results = repeated(&[(&a, "testRace", "PPF")]);
+        let report = summary(&results, Duration::ZERO, Palette::PLAIN);
+        assert!(
+            report.contains("  x.test/testRace  1 of 3 failed\n"),
+            "{report}"
+        );
+        assert!(!report.contains("Failing"), "{report}");
+    }
+
+    #[test]
+    fn summary_has_no_tally_when_there_is_nothing_to_tell_apart() {
+        let a = test_file("x.test");
+        // No `--repeat`: each FAIL line has already named its test.
+        let once = repeated(&[(&a, "testA", "F"), (&a, "testB", "P")]);
+        assert_eq!(
+            summary(&once, Duration::from_millis(1500), Palette::PLAIN),
+            "\nResults: 1 passed, 1 failed, 2 total\nTime:   1.50s"
+        );
+        // Every run of every test passed.
+        let steady = repeated(&[(&a, "testA", "PPP")]);
+        assert_eq!(
+            summary(&steady, Duration::from_millis(1500), Palette::PLAIN),
+            "\nResults: 3 passed, 3 total\nTime:   1.50s"
+        );
+    }
+
+    #[test]
+    fn summary_escapes_the_names_it_tallies() {
+        let a = test_file("x.test");
+        let results = repeated(&[(&a, "test_a\x1b[2K", "PF")]);
+        let report = summary(&results, Duration::ZERO, Palette::PLAIN);
+        assert!(
+            report.contains(r"x.test/test_a\x1b[2K  1 of 2 failed"),
+            "{report}"
+        );
+        assert!(!report.contains('\x1b'), "{report}");
     }
 
     #[test]
@@ -1067,6 +1256,8 @@ mod tests {
 
         assert_eq!(parsed["name"], json!("test_\"odd\"\n\tname"));
         assert_eq!(parsed["file"], json!("/repo/a b.test"));
+        assert_eq!(parsed["selector"], json!("a b.test/test_\"odd\"\n\tname"));
+        assert_eq!(parsed["run"], json!(1));
         assert_eq!(parsed["status"], json!("timeout"));
         assert_eq!(parsed["duration_ms"], json!(1500));
         // The one invalid byte is replaced; everything else survives verbatim.
